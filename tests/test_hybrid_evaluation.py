@@ -34,6 +34,43 @@ def test_empirical_percentiles_use_midrank_for_ties():
     )
 
 
+def test_empirical_percentiles_constant_calibration_returns_half():
+    np.testing.assert_allclose(
+        _empirical_percentile(np.array([-5.0, 0.0, 5.0]), np.array([0.0])),
+        [0.5, 0.5, 0.5],
+    )
+
+
+def test_empirical_percentiles_tied_non_constant_calibration_uses_midrank():
+    # Sorted reference: [1.0, 1.0, 2.0, 3.0] (size 4)
+    # Query 0.5 -> left=0, right=0 -> 0.0
+    # Query 1.0 -> left=0, right=2 -> 2/8 = 0.25
+    # Query 2.0 -> left=2, right=3 -> 5/8 = 0.625
+    # Query 3.0 -> left=3, right=4 -> 7/8 = 0.875
+    # Query 4.0 -> left=4, right=4 -> 1.0
+    np.testing.assert_allclose(
+        _empirical_percentile(
+            np.array([0.5, 1.0, 2.0, 3.0, 4.0]),
+            np.array([2.0, 1.0, 3.0, 1.0]),
+        ),
+        [0.0, 0.25, 0.625, 0.875, 1.0],
+    )
+
+
+def test_empirical_percentiles_handle_empty_and_invalid_inputs():
+    empty = _empirical_percentile(np.array([]), np.array([1.0, 2.0]))
+    assert empty.shape == (0,)
+
+    with pytest.raises(ValueError, match="non-empty one-dimensional"):
+        _empirical_percentile(np.array([1.0]), np.array([]))
+    with pytest.raises(ValueError, match="non-empty one-dimensional"):
+        _empirical_percentile(np.array([1.0]), np.array([[1.0, 2.0]]))
+    with pytest.raises(ValueError, match="finite"):
+        _empirical_percentile(np.array([np.nan]), np.array([1.0, 2.0]))
+    with pytest.raises(ValueError, match="finite"):
+        _empirical_percentile(np.array([1.0]), np.array([1.0, np.inf]))
+
+
 def test_unseen_events_receive_higher_oov_block_score():
     normal_template = "Receiving block from data node"
     unseen_template = "Quantum failure during shuffle"

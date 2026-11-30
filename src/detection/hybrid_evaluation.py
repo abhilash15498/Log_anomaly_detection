@@ -209,7 +209,12 @@ def _empirical_percentile(values: np.ndarray, reference: np.ndarray) -> np.ndarr
         raise ValueError("A non-empty one-dimensional training calibration reference is required")
     if not np.isfinite(values).all() or not np.isfinite(reference).all():
         raise ValueError("Scores and calibration reference must be finite")
+    if values.size == 0:
+        return np.empty(values.shape, dtype=np.float64)
     sorted_reference = np.sort(reference)
+    # Zero-spread calibration distributions cannot establish a meaningful ranking.
+    if sorted_reference[0] == sorted_reference[-1]:
+        return np.full(values.shape, 0.5, dtype=np.float64)
     # Mid-ranks keep tied calibration scores (common for sparse OOV values)
     # from being mislabeled as maximally unusual.
     left = np.searchsorted(sorted_reference, values, side="left")
