@@ -85,3 +85,25 @@ def test_sanitize_and_isolated_vocab_matrix():
     mat = build_count_matrix_from_fit_vocab([["t1", "t2", "unseen_t3"]], ["t1", "t2"])
     assert mat.shape == (1, 2)
     np.testing.assert_allclose(mat, np.log1p([[1.0, 1.0]]))
+
+
+def test_combination_oov_detects_unseen_pairs_and_signatures():
+    from src.detection.hdfs_hybrid_v2 import CombinationOOVDetector
+
+    fit_counts = np.array([
+        [1, 1, 0, 0],
+        [2, 1, 0, 0],
+        [1, 0, 1, 0],
+    ])
+    det = CombinationOOVDetector().fit(fit_counts)
+    test_counts = np.array([
+        [1, 1, 0, 0],  # exact known normal signature
+        [0, 1, 1, 0],  # seen events, unseen pair & unseen signature
+        [1, 0, 0, 1],  # unseen event E4 + unseen pair + unseen signature
+    ])
+    out = det.score_components(test_counts)
+    assert out["unseen_sig"][0] == 0.0
+    assert out["unseen_sig"][1] == 1.0
+    assert out["unseen_pair"][1] == 1.0
+    assert out["unseen_template"][2] > 0.0
+    assert out["combined"][2] > out["combined"][1] > out["combined"][0]
