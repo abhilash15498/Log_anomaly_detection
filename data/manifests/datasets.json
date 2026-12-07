@@ -1,0 +1,54 @@
+{
+  "collection": "LogHub (logpai/loghub)",
+  "collection_url": "https://github.com/logpai/loghub",
+  "zenodo_record": "https://zenodo.org/records/8196385",
+  "license": "Open academic research datasets (see individual dataset READMEs and logpai/loghub)",
+  "datasets": {
+    "HDFS": {
+      "version": "HDFS_v1",
+      "source_url": "https://zenodo.org/records/8196385/files/HDFS_v1.zip?download=1",
+      "local_path": "HDFS_v1/preprocessed/",
+      "status": "available",
+      "citation": "Wei Xu et al., 'Detecting Large-Scale System Problems by Mining Console Logs', ACM SOSP 2009; Jieming Zhu et al., 'Loghub', IEEE ISSRE 2023."
+    },
+    "BGL": {
+      "version": "BGL (LogHub Zenodo 8196385)",
+      "source_url": "https://zenodo.org/records/8196385/files/BGL.zip?download=1",
+      "local_path": "data/raw/BGL/BGL.log",
+      "archive_size_bytes": 57489019,
+      "archive_sha256": "d67fd82a711aea0157a9b83175892c6ee60e384a2ddf5bc51f39118453816da8",
+      "status": "available",
+      "citation": "Adam J. Oliner and Jon Stearley, 'What Supercomputers Say: A Study of Five System Logs', IEEE/IFIP DSN 2007; Jieming Zhu et al., IEEE ISSRE 2023."
+    },
+    "OpenStack": {
+      "version": "OpenStack (LogHub Zenodo 8196385)",
+      "source_url": "https://zenodo.org/records/8196385/files/OpenStack.tar.gz?download=1",
+      "local_path": "data/raw/OpenStack/",
+      "archive_size_bytes": 5394691,
+      "archive_sha256": "87c98c5ed03262e05cdb7a6f3717033df76d88fda0f7d2db23bd9fa4200f1879",
+      "status": "available",
+      "citation": "Min Du et al., 'DeepLog: Anomaly Detection and Diagnosis from System Logs through Deep Learning', ACM CCS 2017; Jieming Zhu et al., IEEE ISSRE 2023."
+    },
+    "Hadoop": {
+      "version": "Hadoop (LogHub Zenodo 8196385)",
+      "source_url": "https://zenodo.org/records/8196385/files/Hadoop.zip?download=1",
+      "local_path": "data/raw/Hadoop/",
+      "archive_size_bytes": 3416419,
+      "archive_sha256": "79e63c6521e90ae164754a29d13e04e0c6c5e782490a7fe1e2b124f4f5737ced",
+      "status": "available",
+      "citation": "Qingwei Lin et al., 'Log Clustering based Problem Identification for Online Service Systems', ICSE 2016; Jieming Zhu et al., IEEE ISSRE 2023."
+    },
+    "Spirit": {
+      "status": "not_available_in_loghub_zenodo_8196385",
+      "notes": "Spirit is not distributed in the official logpai/loghub Zenodo 8196385 archive."
+    },
+    "Thunderbird": {
+      "version": "Thunderbird (LogHub Zenodo 8196385)",
+      "source_url": "https://zenodo.org/records/8196385/files/Thunderbird.tar.gz?download=1",
+      "uncompressed_size_gib": 29.60,
+      "raw_lines": 211212192,
+      "status": "deferred_due_to_resource_size",
+      "notes": "29.60 GiB uncompressed (211.2M lines) deferred to avoid exhausting local CPU/RAM budgets."
+    }
+  }
+}

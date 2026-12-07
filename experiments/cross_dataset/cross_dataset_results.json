@@ -1,0 +1,62 @@
+[
+  {
+    "source_dataset": "HDFS",
+    "target_dataset": "BGL",
+    "gmm_transfer_compatible": false,
+    "reason": "Count-matrix vocabularies are dataset-isolated; only natural-language OOV templates/tokens transfer.",
+    "target_test_sessions": 2899,
+    "target_anomalies": 225,
+    "oov_pr_auc": 0.13143013502656523,
+    "oov_roc_auc": 0.5690983129726586,
+    "oov_f1_at_0_5": 0.1440460947503201,
+    "mean_oov_score": 0.9476763661418403
+  },
+  {
+    "source_dataset": "BGL",
+    "target_dataset": "HDFS",
+    "gmm_transfer_compatible": false,
+    "reason": "Count-matrix vocabularies are dataset-isolated; only natural-language OOV templates/tokens transfer.",
+    "target_test_sessions": 115013,
+    "target_anomalies": 3340,
+    "oov_pr_auc": 0.3897049509739172,
+    "oov_roc_auc": 0.5887494623819084,
+    "oov_f1_at_0_5": 0.05644132383632016,
+    "mean_oov_score": 0.9000332029372032
+  },
+  {
+    "source_dataset": "Hadoop",
+    "target_dataset": "OpenStack",
+    "gmm_transfer_compatible": false,
+    "reason": "Count-matrix vocabularies are dataset-isolated; only natural-language OOV templates/tokens transfer.",
+    "target_test_sessions": 355,
+    "target_anomalies": 0,
+    "oov_pr_auc": 0.0,
+    "oov_roc_auc": 0.0,
+    "oov_f1_at_0_5": 0.0,
+    "mean_oov_score": 0.9002370467372538
+  },
+  {
+    "source_dataset": "OpenStack",
+    "target_dataset": "Hadoop",
+    "gmm_transfer_compatible": false,
+    "reason": "Count-matrix vocabularies are dataset-isolated; only natural-language OOV templates/tokens transfer.",
+    "target_test_sessions": 196,
+    "target_anomalies": 183,
+    "oov_pr_auc": 0.9640112686175453,
+    "oov_roc_auc": 0.7564102564102562,
+    "oov_f1_at_0_5": 0.9656992084432717,
+    "mean_oov_score": 0.9242046954207922
+  },
+  {
+    "source_dataset": "BGL",
+    "target_dataset": "OpenStack",
+    "gmm_transfer_compatible": false,
+    "reason": "Count-matrix vocabularies are dataset-isolated; only natural-language OOV templates/tokens transfer.",
+    "target_test_sessions": 355,
+    "target_anomalies": 0,
+    "oov_pr_auc": 0.0,
+    "oov_roc_auc": 0.0,
+    "oov_f1_at_0_5": 0.0,
+    "mean_oov_score": 0.8925103191070611
+  }
+]

@@ -25,3 +25,13 @@ Thumbs.db
 HDFS_v1/preprocessed/Event_traces.csv
 HDFS_v1/preprocessed/preprocessed_logs.jsonl
 HDFS_v1/preprocessed/sequence_matrix.csv
+
+# Multi-dataset raw & large processed/model artifacts
+data/raw/BGL/
+data/raw/OpenStack/
+data/raw/Hadoop/
+data/raw/Spirit/
+data/raw/Thunderbird/
+data/processed/*.parquet
+data/processed/*.csv
+models/

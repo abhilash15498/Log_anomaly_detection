@@ -118,9 +118,10 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 # Main Navigation Tabs
-tab_observer, tab_audit = st.tabs([
+tab_observer, tab_audit, tab_multi = st.tabs([
     "⚡ Autonomous Real-Time Log Observer",
     "📋 Active Incident Queue & Audit (Benchmark Dataset)",
+    "📊 Multi-Dataset Benchmark & Model Comparison",
 ])
 
 # -------------------------------------------------------------------
@@ -649,3 +650,75 @@ with tab_audit:
                     st.warning(f"Alert suppressed. Detection sensitivity automatically adapted{cutoff_txt}.")
                     time.sleep(0.5)
                     st.rerun()
+
+# -------------------------------------------------------------------
+# TAB 3: MULTI-DATASET BENCHMARK & MODEL COMPARISON
+# -------------------------------------------------------------------
+with tab_multi:
+    import json as _json
+
+    st.markdown("### 📊 Multi-Dataset Benchmark & Cross-Dataset Evaluation (GMM + OOV)")
+    within_path = PROJECT_ROOT / "experiments" / "within_dataset" / "all_datasets.json"
+    cross_path = PROJECT_ROOT / "experiments" / "cross_dataset" / "cross_dataset_results.json"
+
+    if not within_path.is_file():
+        st.info("Multi-dataset results not yet generated. Run `python -m src.detection.multi_dataset_runner`.")
+    else:
+        within_data = _json.loads(within_path.read_text(encoding="utf-8"))
+        ds_choice = st.selectbox("Select Dataset:", list(within_data.keys()), index=0)
+        ds_block = within_data[ds_choice]
+        if ds_choice == "HDFS":
+            eval_block = ds_block
+        else:
+            eval_block = ds_block["chronological"]
+
+        run0 = eval_block["runs"][0]
+        gmm_cfg = run0["gmm_selected_config"]
+        timing = run0["timing_and_memory"]
+        comp = run0["complementarity"]
+
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Fit Normal Sessions", f"{run0['n_fit_normal']:,}")
+        c2.metric("Cal Normal Sessions", f"{run0['n_cal_normal']:,}")
+        c3.metric("Test Sessions", f"{run0['n_test']:,}", delta=f"{run0['n_test_anomalies']} anomalies", delta_color="off")
+        c4.metric("GMM Config", f"K={gmm_cfg['n_components']} ({gmm_cfg['covariance_type']})", delta=f"PCA={gmm_cfg['pca_components']}", delta_color="off")
+
+        st.markdown("#### Model & Fusion Comparison")
+        rows = []
+        for m_name, m_vals in run0["methods"].items():
+            rows.append({
+                "Method": m_name,
+                "Precision": f"{m_vals['precision']:.4f}",
+                "Recall": f"{m_vals['recall']:.4f}",
+                "F1": f"{m_vals['f1']:.4f}",
+                "PR-AUC": f"{m_vals['pr_auc']:.4f}",
+                "ROC-AUC": f"{m_vals['roc_auc']:.4f}",
+                "TP": m_vals["tp"],
+                "FP": m_vals["fp"],
+                "FN": m_vals["fn"],
+                "FP / 1k": f"{m_vals['fp_per_1000']:.2f}",
+            })
+        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+
+        st.markdown(
+            f"**Complementarity:** Pearson(GMM, OOV) = `{comp['pearson_gmm_oov']:.3f}` | "
+            f"Both caught: `{comp['both_caught']}` | GMM-only caught: `{comp['oov_missed_gmm_caught']}` | "
+            f"OOV-only caught: `{comp['gmm_missed_oov_caught']}`"
+        )
+        st.caption(
+            f"Training time: GMM {timing['gmm_train_seconds']:.2f}s, OOV {timing['oov_train_seconds']:.2f}s | "
+            f"Model sizes: GMM {timing.get('gmm_bytes', 0):,} B, OOV {timing.get('oov_bytes', 0):,} B"
+        )
+
+        col_img1, col_img2 = st.columns(2)
+        pr_img = PROJECT_ROOT / "reports" / "pr_curves_multi_dataset.png"
+        cmp_img = PROJECT_ROOT / "reports" / "multi_dataset_comparison.png"
+        if pr_img.is_file():
+            col_img1.image(str(pr_img), caption="Precision-Recall Curves Across Datasets")
+        if cmp_img.is_file():
+            col_img2.image(str(cmp_img), caption="Multi-Dataset PR-AUC Comparison")
+
+        if cross_path.is_file():
+            st.markdown("#### Cross-Dataset Zero-Shot OOV Transfer")
+            cross_rows = _json.loads(cross_path.read_text(encoding="utf-8"))
+            st.dataframe(pd.DataFrame(cross_rows), use_container_width=True, hide_index=True)
