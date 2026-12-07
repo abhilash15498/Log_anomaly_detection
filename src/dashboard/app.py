@@ -22,6 +22,9 @@ from src.dashboard.feedback import (
     persist_adapted_thresholds,
     save_feedback,
 )
+from src.detection.alert_budget import DEFAULT_BUDGETS, select_under_budget
+from src.detection.disagreement import compute_disagreement, compute_priority_scores
+from src.detection.drift_monitor import DriftMonitor
 from src.detection.infer import (
     detect_detailed,
     load_models,
@@ -399,9 +402,61 @@ with tab_audit:
     col_kpi1, col_kpi2, col_kpi3, col_kpi4 = st.columns(4)
 
     all_details = detect_detailed(limit=1000)
+    gmm_arr = np.asarray([d.gmm_calibrated_score for d in all_details], dtype=np.float64)
+    oov_arr = np.asarray([d.oov_calibrated_score for d in all_details], dtype=np.float64)
+    dis_arr = compute_disagreement(gmm_arr, oov_arr) if len(all_details) else np.empty(0)
+    prio_arr = compute_priority_scores(gmm_arr, oov_arr, disagreement_weight=0.25) if len(all_details) else np.empty(0)
+
+    # Drift status on current batch vs calibration reference
+    drift_status_label = "STABLE"
+    drift_detail_txt = "0 drifted windows"
+    if len(all_details) >= 20:
+        _, _, _cfg_dash = load_models()
+        _refs = _cfg_dash.get("calibration_references", {})
+        _g_ref = np.asarray(_refs.get("gmm", gmm_arr), dtype=np.float64)
+        _o_ref = np.asarray(_refs.get("oov", oov_arr), dtype=np.float64)
+        # Compare calibrated batch against uniform [0,1] / reference baseline
+        _mon = DriftMonitor(
+            np.linspace(0.0, 1.0, max(10, len(_g_ref)))[: len(_g_ref)],
+            np.zeros_like(_o_ref),
+            persistence_windows=2,
+        )
+        _rep = _mon.update(gmm_arr, oov_arr, np.asarray([float(d.unseen_template) for d in all_details]))
+        if _rep.sustained_drift:
+            drift_status_label = "SUSTAINED DRIFT"
+        elif _rep.window_drifted:
+            drift_status_label = "WINDOW SHIFT"
+        drift_detail_txt = f"W_gmm={_rep.gmm_wasserstein:.3f} | W_oov={_rep.oov_wasserstein:.3f}"
+
+    # Alert Budget Selector (Phase 9)
+    budget_col1, budget_col2 = st.columns([1, 3])
+    with budget_col1:
+        selected_budget = st.selectbox(
+            "Alert Diagnosis Budget:",
+            list(DEFAULT_BUDGETS),
+            index=2,
+            format_func=lambda b: f"{b * 100:.1f}%",
+        )
+    budget_sel = (
+        select_under_budget(prio_arr, budget_fraction=selected_budget, strategy="budget_aware")
+        if len(prio_arr)
+        else None
+    )
+    selected_idx_set = set(budget_sel.selected_indices.tolist()) if budget_sel else set()
+    deferred_idx_set = set(budget_sel.deferred_indices.tolist()) if budget_sel else set()
+
     anomalies_list = [d for d in all_details if d.result.is_anomaly]
     unseen_in_batch = [d for d in all_details if d.unseen_template or d.unseen_token_ratio > 0.0]
     fb_summary = get_feedback_summary()
+    adapt_history = st.session_state.get("adaptation_history", {"accepted": 0, "rejected": 0, "state": "Idle (Awaiting Verified Feedback)"})
+
+    with budget_col2:
+        st.info(
+            f"**Drift Status:** `{drift_status_label}` ({drift_detail_txt}) | "
+            f"**Budget ({selected_budget*100:.1f}%):** {len(selected_idx_set)} Selected / {len(deferred_idx_set)} Deferred | "
+            f"**Adaptation State:** {adapt_history['state']} "
+            f"(Accepted: {adapt_history['accepted']}, Rejected: {adapt_history['rejected']})"
+        )
 
     with col_kpi1:
         st.markdown(f"""
@@ -461,6 +516,7 @@ with tab_audit:
                     "Combined": f"{d.hybrid_score:.3f}",
                     "GMM": f"{d.gmm_calibrated_score:.3f}",
                     "OOV": f"{d.oov_calibrated_score:.3f}",
+                    "Disagree": f"{abs(d.gmm_calibrated_score - d.oov_calibrated_score):.3f}",
                     "Unseen": "Yes" if d.unseen_template else "No",
                 }
                 for d in filtered_anomalies
@@ -503,7 +559,7 @@ with tab_audit:
             </div>
             """, unsafe_allow_html=True)
 
-            m1, m2, m3 = st.columns(3)
+            m1, m2, m3, m4 = st.columns(4)
             m1.metric(
                 "GMM Calibrated Score",
                 f"{active_detail.gmm_calibrated_score:.3f}",
@@ -520,6 +576,12 @@ with tab_audit:
                 "Combined GMM + OOV",
                 f"{active_detail.hybrid_score:.3f}",
                 delta=f"thr {active_detail.hybrid_threshold:.3f}",
+                delta_color="off",
+            )
+            m4.metric(
+                "Disagreement |G - O|",
+                f"{abs(active_detail.gmm_calibrated_score - active_detail.oov_calibrated_score):.3f}",
+                delta="Budget-Aware Signal",
                 delta_color="off",
             )
 
