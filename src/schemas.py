@@ -29,7 +29,7 @@ class PreprocessedLogRecord(BaseModel):
 class DetectionResult(BaseModel):
     """
     Contract A.2: Detection Result (Member 2 -> Members 3 & 4)
-    Produced by unsupervised anomaly detection models (Isolation Forest / Autoencoder).
+    Produced by unsupervised anomaly detection models (GMM + OOV).
     """
     log_id: str = Field(..., description="Log ID matching the evaluated record")
     anomaly_score: float = Field(..., description="Unsupervised anomaly deviation score")

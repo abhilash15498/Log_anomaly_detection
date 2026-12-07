@@ -18,7 +18,7 @@ def run_demo():
     print("      AI INFRASTRUCTURE MONITORING & INCIDENT DIAGNOSIS")
     print("=" * 65)
 
-    print("\n[+] Scanning system logs with ML detection ensemble...")
+    print("\n[+] Scanning system logs with GMM + OOV detector...")
     start_time = time.time()
     
     # Process sample logs

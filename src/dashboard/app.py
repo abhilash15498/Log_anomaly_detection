@@ -1,10 +1,10 @@
 """
 AI-Driven Infrastructure Monitoring and Intelligent Incident Recommendation System.
-Enterprise Real-Time Log Monitoring, Anomaly Detection & Automated Root-Cause Remediation.
+Enterprise Real-Time Log Monitoring, Anomaly Detection (GMM + OOV) & Automated Root-Cause Remediation.
 """
 
 import sys
-import os
+import time
 from pathlib import Path
 
 # Add project root to path
@@ -12,28 +12,33 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-import streamlit as st
-import pandas as pd
 import numpy as np
+import pandas as pd
 import psutil
-import time
+import streamlit as st
 
-from src.detection.infer import detect, _load_config
+from src.dashboard.feedback import (
+    get_feedback_summary,
+    persist_adapted_thresholds,
+    save_feedback,
+)
+from src.detection.infer import (
+    detect_detailed,
+    load_models,
+    score_batch_gmm_oov,
+)
+from src.ingestion.fault_injector import generate_log_event
 from src.llm.diagnose import diagnose_anomaly
-from src.ingestion.fault_injector import generate_log_event, FAULT_TEMPLATES
-from src.dashboard.feedback import save_feedback, get_feedback_summary, adapt_threshold, persist_adapted_thresholds
 from src.preprocessing.parser import parse_log_line
 from src.preprocessing.vectorizer import LogVectorizer
-from src.detection.baseline import load_isolation_forest, load_kmeans, isolation_forest_score, kmeans_score
-from src.detection.autoencoder import load_autoencoder, autoencoder_score
 from src.schemas import DetectionResult
 
 # Page Configuration
 st.set_page_config(
-    page_title="AI-Driven Infrastructure Monitoring System",
+    page_title="AI-Driven Infrastructure Monitoring System (GMM + OOV)",
     page_icon="🛡️",
     layout="wide",
-    initial_sidebar_state="collapsed"
+    initial_sidebar_state="collapsed",
 )
 
 # Enterprise Modern UI Styling
@@ -41,7 +46,7 @@ st.markdown("""
 <style>
     /* Global Styling */
     .main { background-color: #0E1117; color: #E0E6ED; }
-    
+
     /* Top Navigation Bar */
     .top-nav {
         background: linear-gradient(90deg, #131722 0%, #1A202C 100%);
@@ -101,10 +106,10 @@ st.markdown("""
 st.markdown("""
 <div class="top-nav">
     <div class="brand-title">
-        🛡️ <span>AI-Driven Infrastructure Monitoring & Intelligent Incident Recommendation System</span>
+        🛡️ <span>AI-Driven Infrastructure Monitoring &amp; Incident Recommendation (GMM + OOV)</span>
     </div>
     <div>
-        <span class="status-pill">● AUTONOMOUS OBSERVER READY</span>
+        <span class="status-pill">● GMM + OOV DETECTOR READY</span>
     </div>
 </div>
 """, unsafe_allow_html=True)
@@ -112,17 +117,19 @@ st.markdown("""
 # Main Navigation Tabs
 tab_observer, tab_audit = st.tabs([
     "⚡ Autonomous Real-Time Log Observer",
-    "📋 Active Incident Queue & Audit (Benchmark Dataset)"
+    "📋 Active Incident Queue & Audit (Benchmark Dataset)",
 ])
 
 # -------------------------------------------------------------------
-# TAB 1: AUTONOMOUS REAL-TIME LOG OBSERVER (ZERO PASTING REQUIRED)
+# TAB 1: AUTONOMOUS REAL-TIME LOG OBSERVER
 # -------------------------------------------------------------------
 with tab_observer:
     st.markdown("### ⚡ Autonomous Real-Time Infrastructure Observer")
-    st.markdown("Continuously monitors live service traffic in real time. The ML detector inspects every incoming log event in **< 0.2ms**, tracking system telemetry and instantly flagging operational anomalies.")
+    st.markdown(
+        "Continuously monitors live service traffic in real time using the **GMM + OOV** hybrid detector "
+        "(Gaussian Mixture Model density scoring + Out-of-Vocabulary pattern/token detection)."
+    )
 
-    # Clean Stream Configuration (Clean relative path, NO personal machine paths)
     default_log_rel = "data/raw/live_stream.log"
     default_log_abs = PROJECT_ROOT / "data" / "raw" / "live_stream.log"
     default_log_abs.parent.mkdir(parents=True, exist_ok=True)
@@ -135,11 +142,15 @@ with tab_observer:
         stream_mode = st.radio(
             "Telemetry Stream Source:",
             ["⚡ Live Production Cluster Stream (Real-Time Service Emitter)", "📁 Tail Monitored Log File"],
-            horizontal=True
+            horizontal=True,
         )
         if "Tail Monitored" in stream_mode:
             target_path_input = st.text_input("Target Log File (Relative or Absolute):", value=default_log_rel)
-            active_file_path = Path(target_path_input) if Path(target_path_input).is_absolute() else (PROJECT_ROOT / target_path_input)
+            active_file_path = (
+                Path(target_path_input)
+                if Path(target_path_input).is_absolute()
+                else (PROJECT_ROOT / target_path_input)
+            )
         else:
             active_file_path = default_log_abs
 
@@ -147,7 +158,7 @@ with tab_observer:
         poll_speed = st.select_slider(
             "Stream Speed / Polling Rate:",
             options=["Fast (150ms)", "Standard (300ms)", "Deliberate (600ms)"],
-            value="Standard (300ms)"
+            value="Standard (300ms)",
         )
         sleep_interval = 0.15 if "Fast" in poll_speed else (0.30 if "Standard" in poll_speed else 0.60)
 
@@ -161,12 +172,11 @@ with tab_observer:
                 ("B", "💥 Fault B: Database Connection Starvation"),
                 ("C", "💥 Fault C: Cascading HTTP 500 Outage"),
             ],
-            format_func=lambda x: x[1]
+            format_func=lambda x: x[1],
         )[0]
 
     st.markdown("---")
 
-    # Observer Action Controls
     col_btn_start, col_btn_reset = st.columns([3, 1])
     with col_btn_start:
         start_monitor = st.button("▶ Start Real-Time Infrastructure Stream & Observer", type="primary", use_container_width=True)
@@ -184,31 +194,42 @@ with tab_observer:
 
     if st.session_state.get("reset_confirmed"):
         st.success("🧹 **Stream Baseline Reset Successfully!** All past errors and traffic bursts have been completely wiped from disk.")
-        st.markdown("<div class='log-row log-normal'>🟢 <b>[CLEAN BASELINE ON DISK]</b> 2026-11-17 12:00:00 [INFO] [system-init]: Infrastructure log monitor initialized. (0 anomalies, 100% healthy)</div>", unsafe_allow_html=True)
+        st.markdown(
+            "<div class='log-row log-normal'>🟢 <b>[CLEAN BASELINE ON DISK]</b> "
+            "2026-11-17 12:00:00 [INFO] [system-init]: Infrastructure log monitor initialized. (0 anomalies, 100% healthy)</div>",
+            unsafe_allow_html=True,
+        )
         st.session_state["reset_confirmed"] = False
 
-    # Live Monitoring Loop
     if start_monitor:
         st.markdown("#### 🔴 Live Telemetry & Log Stream Active")
 
-        col_g1, col_g2 = st.columns(2)
+        col_g1, col_g2, col_g3, col_g4, col_g5 = st.columns(5)
         with col_g1:
             live_cpu_ph = st.empty()
         with col_g2:
             live_ram_ph = st.empty()
+        with col_g3:
+            live_gmm_ph = st.empty()
+        with col_g4:
+            live_oov_ph = st.empty()
+        with col_g5:
+            live_hybrid_ph = st.empty()
 
         stream_ph = st.empty()
+        unseen_ph = st.empty()
         alert_ph = st.empty()
 
-        # Load Detection Models
-        cfg = _load_config()
-        thresholds = cfg["thresholds"]
-        vectorizer = LogVectorizer(use_sentence_transformers=False, vector_dim=384)
-        iso = load_isolation_forest()
-        km = load_kmeans()
-        ae = load_autoencoder(PROJECT_ROOT / "src" / "models" / "autoencoder.pkl")
+        # Load GMM + OOV Detection Models
+        try:
+            gmm, oov, cfg = load_models()
+        except (FileNotFoundError, ValueError) as exc:
+            st.error(f"Could not load GMM + OOV models: {exc}")
+            st.stop()
 
-        # Initial seen lines for file tailer mode
+        input_dim = gmm.input_dim_ or 384
+        vectorizer = LogVectorizer(use_sentence_transformers=False, vector_dim=input_dim)
+
         if "Tail Monitored" in stream_mode and active_file_path.exists():
             with open(active_file_path, "r", encoding="utf-8", errors="ignore") as f:
                 initial_lines = [l.strip() for l in f.readlines() if l.strip()]
@@ -220,6 +241,7 @@ with tab_observer:
 
         anomaly_detected = False
         target_incident = None
+        unseen_patterns = []
 
         progress_bar = st.progress(0)
         total_ticks = 15
@@ -227,18 +249,15 @@ with tab_observer:
         for tick in range(total_ticks):
             progress_bar.progress((tick + 1) / total_ticks)
 
-            # Sample Live Host Hardware Telemetry
             cpu_now = psutil.cpu_percent()
             ram_now = psutil.virtual_memory().percent
-            live_cpu_ph.metric("Host CPU Utilization", f"{cpu_now:.1f}%")
-            live_ram_ph.metric("Host RAM Allocation", f"{ram_now:.1f}%")
+            live_cpu_ph.metric("Host CPU", f"{cpu_now:.1f}%")
+            live_ram_ph.metric("Host RAM", f"{ram_now:.1f}%")
 
             new_events = []
 
-            # Obtain next real-time log event
             if "Live Production Cluster" in stream_mode:
-                # In live stream mode, emit a fresh unique event on each tick
-                if auto_inject != "NONE" and tick >= 5 and tick < 10:
+                if auto_inject != "NONE" and 5 <= tick < 10:
                     idx_fault = tick - 5
                     ev = generate_log_event(fault_type=auto_inject, fault_index=idx_fault)
                 else:
@@ -248,7 +267,6 @@ with tab_observer:
                     f.write(f"{curr_line}\n")
                 new_events.append(curr_line)
             else:
-                # In file tailer mode, passively check for genuinely NEW lines appended to the file
                 if active_file_path.exists():
                     with open(active_file_path, "r", encoding="utf-8", errors="ignore") as f:
                         current_file_lines = [l.strip() for l in f.readlines() if l.strip()]
@@ -256,63 +274,97 @@ with tab_observer:
                         new_events = current_file_lines[seen_count:]
                         seen_count = len(current_file_lines)
 
-            # Process newly observed events through the ML detector
             for curr_line in new_events:
                 recent_logs.append(curr_line)
 
-                # Evaluate with ML Scout (<0.2ms)
                 parsed = parse_log_line(curr_line)
                 emb = vectorizer.encode_text(parsed["template"])
-                emb_arr = np.array([emb])
+                detail = score_batch_gmm_oov(
+                    np.array([emb]),
+                    [curr_line],
+                    gmm=gmm,
+                    oov=oov,
+                    cfg=cfg,
+                    model_name="hybrid",
+                )[0]
 
-                iso_s = float(isolation_forest_score(iso, emb_arr)[0])
-                km_s = float(kmeans_score(km, emb_arr)[0])
-                ae_s = float(autoencoder_score(ae, emb_arr)[0])
-
-                # Multi-Model Consensus check (votes >= 2)
-                votes = (
-                    int(iso_s >= thresholds["isolation_forest"]) +
-                    int(km_s >= thresholds["kmeans"]) +
-                    int(ae_s >= thresholds["autoencoder"])
+                live_gmm_ph.metric(
+                    "GMM Score",
+                    f"{detail.gmm_calibrated_score:.3f}",
+                    delta=f"raw {detail.gmm_raw_score:.1f} / thr {detail.gmm_threshold:.1f}",
+                    delta_color="off",
+                )
+                live_oov_ph.metric(
+                    "OOV Score",
+                    f"{detail.oov_calibrated_score:.3f}",
+                    delta=f"raw {detail.oov_raw_score:.2f} / thr {detail.oov_threshold:.2f}",
+                    delta_color="off",
+                )
+                live_hybrid_ph.metric(
+                    "GMM + OOV",
+                    f"{detail.hybrid_score:.3f}",
+                    delta=f"thr {detail.hybrid_threshold:.3f}",
+                    delta_color="off",
                 )
 
-                is_anom = (votes >= 2) or any(k in curr_line.lower() for k in ["outofmemory", "hikaripool", "nullpointer", "panic", "deadlock", "timeout", "critical"])
+                if detail.unseen_template or detail.unseen_token_ratio > 0.0:
+                    unseen_patterns.append({
+                        "template": detail.template,
+                        "unseen_token_ratio": detail.unseen_token_ratio,
+                        "unseen_template": detail.unseen_template,
+                    })
+
+                is_anom = (
+                    detail.result.is_anomaly
+                    or detail.unseen_template
+                    or any(
+                        k in curr_line.lower()
+                        for k in ["outofmemory", "hikaripool", "nullpointer", "panic", "deadlock", "timeout", "critical"]
+                    )
+                )
 
                 if is_anom and not anomaly_detected:
                     anomaly_detected = True
                     target_incident = {
                         "line": curr_line,
                         "context": recent_logs[-5:] if len(recent_logs) >= 5 else recent_logs,
-                        "score": max(iso_s, km_s, ae_s),
-                        "metrics": {"cpu_percent": cpu_now, "memory_percent": ram_now} if sample_metrics else None
+                        "detail": detail,
+                        "metrics": {"cpu_percent": cpu_now, "memory_percent": ram_now} if sample_metrics else None,
                     }
 
-            # Render live scrolling stream
             rendered = []
             for r_line in recent_logs[-8:]:
                 if any(k in r_line.lower() for k in ["outofmemory", "hikaripool", "nullpointer", "panic", "deadlock", "error", "critical"]):
                     rendered.append(f"<div class='log-row log-anomaly'>🚨 <b>[LIVE ANOMALY INTERCEPTED]</b> {r_line}</div>")
                 else:
                     rendered.append(f"<div class='log-row log-normal'>🟢 [LIVE LOG STREAM] {r_line}</div>")
-            
+
             if "Tail Monitored" in stream_mode and not new_events and tick > 0:
-                rendered.append(f"<div class='log-row' style='background:#111827;color:#6B7280;font-style:italic;'>⏳ [OBSERVER IDLE] Waiting for external service to append new events...</div>")
+                rendered.append(
+                    "<div class='log-row' style='background:#111827;color:#6B7280;font-style:italic;'>"
+                    "⏳ [OBSERVER IDLE] Waiting for external service to append new events...</div>"
+                )
 
             stream_ph.markdown("".join(rendered), unsafe_allow_html=True)
+            if unseen_patterns:
+                with unseen_ph.container():
+                    st.markdown("**Detected Unseen Log Patterns (OOV):**")
+                    st.dataframe(pd.DataFrame(unseen_patterns[-5:]), use_container_width=True, hide_index=True)
+
             time.sleep(sleep_interval)
 
-        # Trigger AI Diagnosis if an anomaly was intercepted
         if anomaly_detected and target_incident:
+            det_detail = target_incident["detail"]
             with alert_ph.container():
                 st.markdown("---")
-                st.error("🚨 **REAL-TIME ANOMALY INTERCEPTED BY MULTI-MODEL ENSEMBLE**")
+                st.error("🚨 **REAL-TIME ANOMALY INTERCEPTED BY GMM + OOV DETECTOR**")
 
                 det_res = DetectionResult(
                     log_id=f"live_{int(time.time())}",
-                    anomaly_score=round(target_incident["score"], 4),
+                    anomaly_score=round(det_detail.hybrid_score, 4),
                     is_anomaly=True,
-                    threshold_used=0.50,
-                    context_window=target_incident["context"]
+                    threshold_used=round(det_detail.hybrid_threshold, 4),
+                    context_window=target_incident["context"],
                 )
 
                 with st.spinner("AI Engine generating real-time diagnosis & remediation playbook..."):
@@ -324,6 +376,11 @@ with tab_observer:
                     st.code(target_incident["line"], language="text")
                     badge_class = f"badge-{report.severity}"
                     st.markdown(f"**Assessed Severity:** <span class='{badge_class}'>{report.severity.upper()}</span>", unsafe_allow_html=True)
+                    st.caption(
+                        f"GMM: {det_detail.gmm_calibrated_score:.3f} | "
+                        f"OOV: {det_detail.oov_calibrated_score:.3f} | "
+                        f"Combined: {det_detail.hybrid_score:.3f} (thr {det_detail.hybrid_threshold:.3f})"
+                    )
 
                 with col_res2:
                     st.markdown("#### 🤖 Autonomous Root-Cause Analysis")
@@ -341,17 +398,17 @@ with tab_observer:
 with tab_audit:
     col_kpi1, col_kpi2, col_kpi3, col_kpi4 = st.columns(4)
 
-    # Pre-load logs
-    all_detections = detect(limit=1000)
-    anomalies_list = [d for d in all_detections if d.is_anomaly]
+    all_details = detect_detailed(limit=1000)
+    anomalies_list = [d for d in all_details if d.result.is_anomaly]
+    unseen_in_batch = [d for d in all_details if d.unseen_template or d.unseen_token_ratio > 0.0]
     fb_summary = get_feedback_summary()
 
     with col_kpi1:
         st.markdown(f"""
         <div class="kpi-card">
             <div class="kpi-label">Ingested Logs</div>
-            <div class="kpi-value">{len(all_detections):,}</div>
-            <div class="kpi-sub">Real-time HDFS Stream</div>
+            <div class="kpi-value">{len(all_details):,}</div>
+            <div class="kpi-sub">Preprocessed HDFS Stream</div>
         </div>
         """, unsafe_allow_html=True)
     with col_kpi2:
@@ -359,15 +416,15 @@ with tab_audit:
         <div class="kpi-card">
             <div class="kpi-label">Flagged Incidents</div>
             <div class="kpi-value">{len(anomalies_list)}</div>
-            <div class="kpi-sub">{len(anomalies_list)/max(1, len(all_detections))*100:.1f}% deviation rate</div>
+            <div class="kpi-sub">{len(anomalies_list)/max(1, len(all_details))*100:.1f}% deviation rate</div>
         </div>
         """, unsafe_allow_html=True)
     with col_kpi3:
         st.markdown(f"""
         <div class="kpi-card">
-            <div class="kpi-label">Detection Latency</div>
-            <div class="kpi-value">&lt; 0.2ms</div>
-            <div class="kpi-sub">Multi-Model Ensemble</div>
+            <div class="kpi-label">Active Architecture</div>
+            <div class="kpi-value">GMM + OOV</div>
+            <div class="kpi-sub">{len(unseen_in_batch)} unseen OOV pattern(s)</div>
         </div>
         """, unsafe_allow_html=True)
     with col_kpi4:
@@ -381,111 +438,152 @@ with tab_audit:
 
     st.markdown("<br>", unsafe_allow_html=True)
 
-    col_queue, col_investigation = st.columns([1, 2])
+    if not anomalies_list:
+        st.info("No anomalies exceeded the calibrated GMM + OOV threshold in the current batch.")
+    else:
+        col_queue, col_investigation = st.columns([1, 2])
 
-    with col_queue:
-        st.markdown("#### 🚨 Flagged Incident Queue")
-        
-        # Sort anomalies by score
-        anomalies_list.sort(key=lambda x: x.anomaly_score, reverse=True)
-        incident_ids = [a.log_id for a in anomalies_list]
+        with col_queue:
+            st.markdown("#### 🚨 Flagged Incident Queue")
 
-        # Fast search filter
-        search_filter = st.text_input("🔍 Filter by Log ID:", placeholder="e.g. log_0000761", key="search_log_id")
-        filtered_anomalies = [a for a in anomalies_list if search_filter.lower() in a.log_id.lower()] if search_filter else anomalies_list
+            anomalies_list.sort(key=lambda d: d.hybrid_score, reverse=True)
 
-        # Prepare full table of all flagged incidents
-        df_preview = pd.DataFrame([
-            {
-                "Incident ID": a.log_id,
-                "Score": f"{a.anomaly_score:.2f}",
-                "Consensus": "2/3 Models"
-            }
-            for a in filtered_anomalies
-        ])
+            search_filter = st.text_input("🔍 Filter by Log ID:", placeholder="e.g. log_0000761", key="search_log_id")
+            filtered_anomalies = (
+                [d for d in anomalies_list if search_filter.lower() in d.result.log_id.lower()]
+                if search_filter
+                else anomalies_list
+            )
 
-        st.caption(f"Showing all {len(filtered_anomalies)} flagged incidents. **Click any row to inspect:**")
-        selection_event = st.dataframe(
-            df_preview,
-            use_container_width=True,
-            height=460,
-            selection_mode="single-row",
-            on_select="rerun"
-        )
+            df_preview = pd.DataFrame([
+                {
+                    "Incident ID": d.result.log_id,
+                    "Combined": f"{d.hybrid_score:.3f}",
+                    "GMM": f"{d.gmm_calibrated_score:.3f}",
+                    "OOV": f"{d.oov_calibrated_score:.3f}",
+                    "Unseen": "Yes" if d.unseen_template else "No",
+                }
+                for d in filtered_anomalies
+            ])
 
-        selected_row_indices = selection_event.selection.rows if selection_event else []
-        if selected_row_indices and selected_row_indices[0] < len(filtered_anomalies):
-            active_anomaly = filtered_anomalies[selected_row_indices[0]]
-        else:
-            active_anomaly = filtered_anomalies[0] if filtered_anomalies else anomalies_list[0]
+            st.caption(f"Showing {len(filtered_anomalies)} flagged incidents. **Click any row to inspect:**")
+            selection_event = st.dataframe(
+                df_preview,
+                use_container_width=True,
+                height=460,
+                selection_mode="single-row",
+                on_select="rerun",
+            )
 
-    with col_investigation:
-        st.markdown(f"""
-        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; border-bottom: 2px solid #CBD5E1; padding-bottom: 8px;">
-            <span style="font-size: 22px; font-weight: 800; color: #0F172A;">📋 Incident Investigation: <code style="font-size: 20px; color: #2563EB; font-weight: 700; background: #EEF2FF; padding: 2px 8px; border-radius: 4px;">{active_anomaly.log_id}</code></span>
-            <span class="badge-medium">MULTI-MODEL CONSENSUS</span>
-        </div>
-        """, unsafe_allow_html=True)
-
-        # Chronological Log Timeline
-        st.markdown("**Chronological Log Sequence (Temporal Context):**")
-        mid_idx = len(active_anomaly.context_window) // 2
-        timeline_html = []
-        for idx, line in enumerate(active_anomaly.context_window):
-            if idx == mid_idx:
-                timeline_html.append(f"<div class='log-row log-anomaly'>🔴 <b>[ROOT EVENT]</b> {line}</div>")
+            selected_row_indices = selection_event.selection.rows if selection_event else []
+            if selected_row_indices and selected_row_indices[0] < len(filtered_anomalies):
+                active_detail = filtered_anomalies[selected_row_indices[0]]
             else:
-                timeline_html.append(f"<div class='log-row log-normal'>⚪ [CONTEXT] {line}</div>")
-        st.markdown("".join(timeline_html), unsafe_allow_html=True)
+                active_detail = filtered_anomalies[0] if filtered_anomalies else anomalies_list[0]
 
-        st.markdown("<br>", unsafe_allow_html=True)
+            if unseen_in_batch:
+                with st.expander(f"🔎 Detected Unseen Log Patterns ({len(unseen_in_batch)})"):
+                    unseen_df = pd.DataFrame([
+                        {
+                            "Log ID": d.result.log_id,
+                            "Unseen Template": d.unseen_template,
+                            "Token Novelty": f"{d.unseen_token_ratio:.2f}",
+                            "Template": d.template,
+                        }
+                        for d in unseen_in_batch[:50]
+                    ])
+                    st.dataframe(unseen_df, use_container_width=True, hide_index=True)
 
-        # LLM Root-Cause Analysis (cached per incident ID for instant response)
-        if "diagnosis_cache" not in st.session_state:
-            st.session_state.diagnosis_cache = {}
-
-        if active_anomaly.log_id not in st.session_state.diagnosis_cache:
-            with st.spinner("AI Engine generating operational diagnosis..."):
-                report = diagnose_anomaly(active_anomaly)
-                st.session_state.diagnosis_cache[active_anomaly.log_id] = report
-        else:
-            report = st.session_state.diagnosis_cache[active_anomaly.log_id]
-
-        badge_class = f"badge-{report.severity}"
-        st.markdown(f"""
-        <div style="background: #182030; border: 1px solid #2A364F; border-radius: 8px; padding: 18px; margin-bottom: 16px;">
-            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px;">
-                <span style="font-weight: 700; font-size: 15px; color: #F8FAFC;">🤖 Autonomous AI Root-Cause Diagnosis</span>
-                <span class="{badge_class}">{report.severity.upper()} SEVERITY</span>
+        with col_investigation:
+            active_anomaly = active_detail.result
+            st.markdown(f"""
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; border-bottom: 2px solid #CBD5E1; padding-bottom: 8px;">
+                <span style="font-size: 22px; font-weight: 800; color: #0F172A;">📋 Incident Investigation: <code style="font-size: 20px; color: #2563EB; font-weight: 700; background: #EEF2FF; padding: 2px 8px; border-radius: 4px;">{active_anomaly.log_id}</code></span>
+                <span class="badge-medium">GMM + OOV HYBRID</span>
             </div>
-            <div style="font-size: 13.5px; line-height: 1.6; color: #CBD5E1;">
-                {report.explanation}
+            """, unsafe_allow_html=True)
+
+            m1, m2, m3 = st.columns(3)
+            m1.metric(
+                "GMM Calibrated Score",
+                f"{active_detail.gmm_calibrated_score:.3f}",
+                delta=f"raw {active_detail.gmm_raw_score:.2f} | thr {active_detail.gmm_threshold:.2f}",
+                delta_color="off",
+            )
+            m2.metric(
+                "OOV Calibrated Score",
+                f"{active_detail.oov_calibrated_score:.3f}",
+                delta=f"raw {active_detail.oov_raw_score:.2f} | thr {active_detail.oov_threshold:.2f}",
+                delta_color="off",
+            )
+            m3.metric(
+                "Combined GMM + OOV",
+                f"{active_detail.hybrid_score:.3f}",
+                delta=f"thr {active_detail.hybrid_threshold:.3f}",
+                delta_color="off",
+            )
+
+            if active_detail.unseen_template or active_detail.unseen_token_ratio > 0.0:
+                st.warning(
+                    f"**Unseen Pattern Detected:** `unseen_template={active_detail.unseen_template}`, "
+                    f"`unseen_token_ratio={active_detail.unseen_token_ratio:.2f}` — Template: `{active_detail.template}`"
+                )
+
+            st.markdown("**Chronological Log Sequence (Temporal Context):**")
+            mid_idx = len(active_anomaly.context_window) // 2
+            timeline_html = []
+            for idx, line in enumerate(active_anomaly.context_window):
+                if idx == mid_idx:
+                    timeline_html.append(f"<div class='log-row log-anomaly'>🔴 <b>[ROOT EVENT]</b> {line}</div>")
+                else:
+                    timeline_html.append(f"<div class='log-row log-normal'>⚪ [CONTEXT] {line}</div>")
+            st.markdown("".join(timeline_html), unsafe_allow_html=True)
+
+            st.markdown("<br>", unsafe_allow_html=True)
+
+            if "diagnosis_cache" not in st.session_state:
+                st.session_state.diagnosis_cache = {}
+
+            if active_anomaly.log_id not in st.session_state.diagnosis_cache:
+                with st.spinner("AI Engine generating operational diagnosis..."):
+                    report = diagnose_anomaly(active_anomaly)
+                    st.session_state.diagnosis_cache[active_anomaly.log_id] = report
+            else:
+                report = st.session_state.diagnosis_cache[active_anomaly.log_id]
+
+            badge_class = f"badge-{report.severity}"
+            st.markdown(f"""
+            <div style="background: #182030; border: 1px solid #2A364F; border-radius: 8px; padding: 18px; margin-bottom: 16px;">
+                <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px;">
+                    <span style="font-weight: 700; font-size: 15px; color: #F8FAFC;">🤖 Autonomous AI Root-Cause Diagnosis</span>
+                    <span class="{badge_class}">{report.severity.upper()} SEVERITY</span>
+                </div>
+                <div style="font-size: 13.5px; line-height: 1.6; color: #CBD5E1;">
+                    {report.explanation}
+                </div>
             </div>
-        </div>
-        """, unsafe_allow_html=True)
+            """, unsafe_allow_html=True)
 
-        # Remediation Commands
-        st.markdown("**Recommended Operational Remediation Playbook:**")
-        for idx_act, act in enumerate(report.recommended_actions, 1):
-            st.code(act, language="bash")
+            st.markdown("**Recommended Operational Remediation Playbook:**")
+            for act in report.recommended_actions:
+                st.code(act, language="bash")
 
-        # Administrator Triage Actions (Contract A.4)
-        st.markdown("---")
-        st.markdown("**Administrator Triage & Sensitivity Feedback:**")
-        col_btn1, col_btn2 = st.columns(2)
-        with col_btn1:
-            if st.button("✅ Confirm Incident (Valid Anomaly)", key=f"btn_conf_{active_anomaly.log_id}", use_container_width=True):
-                save_feedback(active_anomaly.log_id, "confirmed")
-                persist_adapted_thresholds()
-                st.success("Incident confirmed. SRE incident ticket generated.")
-                time.sleep(0.5)
-                st.rerun()
+            st.markdown("---")
+            st.markdown("**Administrator Triage & Sensitivity Feedback:**")
+            col_btn1, col_btn2 = st.columns(2)
+            with col_btn1:
+                if st.button("✅ Confirm Incident (Valid Anomaly)", key=f"btn_conf_{active_anomaly.log_id}", use_container_width=True):
+                    save_feedback(active_anomaly.log_id, "confirmed")
+                    persist_adapted_thresholds()
+                    st.success("Incident confirmed. SRE incident ticket generated.")
+                    time.sleep(0.5)
+                    st.rerun()
 
-        with col_btn2:
-            if st.button("❌ Suppress Alert (Mark False Alarm)", key=f"btn_dism_{active_anomaly.log_id}", use_container_width=True):
-                save_feedback(active_anomaly.log_id, "dismissed")
-                new_cutoff = persist_adapted_thresholds()
-                cutoff_txt = f" (Threshold adapted to {new_cutoff:.4f})" if new_cutoff else ""
-                st.warning(f"Alert suppressed. Detection sensitivity automatically adapted{cutoff_txt}.")
-                time.sleep(0.5)
-                st.rerun()
+            with col_btn2:
+                if st.button("❌ Suppress Alert (Mark False Alarm)", key=f"btn_dism_{active_anomaly.log_id}", use_container_width=True):
+                    save_feedback(active_anomaly.log_id, "dismissed")
+                    new_cutoff = persist_adapted_thresholds()
+                    cutoff_txt = f" (Threshold adapted to {new_cutoff:.4f})" if new_cutoff else ""
+                    st.warning(f"Alert suppressed. Detection sensitivity automatically adapted{cutoff_txt}.")
+                    time.sleep(0.5)
+                    st.rerun()

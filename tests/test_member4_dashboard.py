@@ -92,3 +92,37 @@ def test_integration_pipeline_wiring():
         assert report.severity in ["low", "medium", "high", "critical"]
         assert len(report.recommended_actions) >= 1
 
+
+def test_dashboard_compiles_and_uses_gmm_oov_only():
+    import ast
+
+    app_path = Path(__file__).resolve().parents[1] / "src" / "dashboard" / "app.py"
+    source = app_path.read_text(encoding="utf-8")
+    tree = ast.parse(source)
+
+    imported_modules = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module:
+            imported_modules.add(node.module)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                imported_modules.add(alias.name)
+
+    assert "src.detection.baseline" not in imported_modules
+    assert "src.detection.autoencoder" not in imported_modules
+    assert "src.detection.infer" in imported_modules
+
+
+def test_dashboard_detailed_inference_compatibility():
+    from src.detection.infer import detect_detailed
+
+    details = detect_detailed(limit=10)
+    assert len(details) == 10
+    first = details[0]
+    assert hasattr(first, "gmm_calibrated_score")
+    assert hasattr(first, "oov_calibrated_score")
+    assert hasattr(first, "hybrid_score")
+    assert hasattr(first, "unseen_template")
+    assert hasattr(first, "template")
+
+

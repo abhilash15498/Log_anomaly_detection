@@ -1,35 +1,90 @@
+"""Inference pipeline using ONLY GMM and OOV anomaly detectors."""
+
 import json
-import warnings
+from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional, Sequence
+
 import numpy as np
 import pandas as pd
 
+from ..preprocessing.parser import parse_log_line
 from ..schemas import DetectionResult
 from .data_loader import load_preprocessed
-from .baseline import load_isolation_forest, load_kmeans, isolation_forest_score, kmeans_score
-from .autoencoder import load_autoencoder, autoencoder_score
+from .gmm import GMMDetector
+from .hybrid_evaluation import _empirical_percentile, fuse_calibrated_scores
+from .oov import OOVDetector
 
-# Silence Scikit-learn unpickle warnings
-warnings.filterwarnings("ignore")
+MODEL_DIR = Path(__file__).resolve().parents[1] / "models"
+CONFIG_PATH = MODEL_DIR / "config.json"
+GMM_MODEL_PATH = MODEL_DIR / "gmm.joblib"
+OOV_MODEL_PATH = MODEL_DIR / "oov.joblib"
 
-CONFIG_PATH = Path(__file__).resolve().parents[1] / "models" / "config.json"
-
-
-def _load_config():
-    if not CONFIG_PATH.is_file():
-        raise FileNotFoundError(f"Detection config not found at {CONFIG_PATH}. Run train.py first.")
-    with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-        return json.load(f)
+SUPPORTED_MODELS = ("hybrid", "gmm", "oov")
 
 
-def _normalize_score(score: float, s_min: float, s_max: float) -> float:
-    """Scale raw model score into a normalized 0.0 - 1.0 score."""
-    denom = s_max - s_min
-    if abs(denom) < 1e-8:
-        return 0.5
-    norm = (score - s_min) / denom
-    return float(np.clip(norm, 0.0, 1.0))
+@dataclass(frozen=True)
+class EventDetectionDetail:
+    """Detailed per-event GMM, OOV, and combined GMM + OOV scoring output."""
+
+    result: DetectionResult
+    gmm_raw_score: float
+    gmm_calibrated_score: float
+    gmm_threshold: float
+    oov_raw_score: float
+    oov_calibrated_score: float
+    oov_threshold: float
+    unseen_token_ratio: float
+    unseen_template: bool
+    template: str
+    hybrid_score: float
+    hybrid_threshold: float
+
+
+def _load_config(config_path: Optional[Path] = None) -> dict:
+    path = Path(config_path) if config_path is not None else CONFIG_PATH
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"Detection config not found at {path}. Run `python -m src.detection.train` first."
+        )
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid JSON in detection config at {path}: {exc}") from exc
+
+    if not isinstance(cfg, dict) or "thresholds" not in cfg:
+        raise ValueError(f"Detection config at {path} is missing required 'thresholds' key")
+    thresholds = cfg["thresholds"]
+    for key in ("gmm", "oov", "hybrid"):
+        if key not in thresholds:
+            raise ValueError(f"Detection config at {path} is missing threshold '{key}'")
+    return cfg
+
+
+def load_models(
+    model_dir: Optional[Path] = None,
+    config_path: Optional[Path] = None,
+):
+    """Load trained GMMDetector, OOVDetector, and config.json."""
+    base_dir = Path(model_dir) if model_dir is not None else MODEL_DIR
+    gmm_path = base_dir / "gmm.joblib"
+    oov_path = base_dir / "oov.joblib"
+    cfg_path = Path(config_path) if config_path is not None else (base_dir / "config.json")
+
+    if not gmm_path.is_file():
+        raise FileNotFoundError(
+            f"Trained GMM model not found at {gmm_path}. Run `python -m src.detection.train` first."
+        )
+    if not oov_path.is_file():
+        raise FileNotFoundError(
+            f"Trained OOV model not found at {oov_path}. Run `python -m src.detection.train` first."
+        )
+
+    cfg = _load_config(cfg_path)
+    gmm = GMMDetector.load(gmm_path)
+    oov = OOVDetector.load(oov_path)
+    return gmm, oov, cfg
 
 
 def _extract_context(df: pd.DataFrame, idx: int, window: int = 2) -> List[str]:
@@ -39,82 +94,154 @@ def _extract_context(df: pd.DataFrame, idx: int, window: int = 2) -> List[str]:
     return df.iloc[start:end]["raw_text"].tolist()
 
 
-def detect(limit: Optional[int] = None, model_name: str = "ensemble") -> List[DetectionResult]:
-    """Run detection models on pre-processed data and return DetectionResult objects.
+def _calibration_reference(cfg: dict, key: str, fallback_scores: np.ndarray) -> np.ndarray:
+    refs = cfg.get("calibration_references", {})
+    values = refs.get(key)
+    if isinstance(values, list) and len(values) > 0:
+        arr = np.asarray(values, dtype=np.float64)
+        if arr.ndim == 1 and np.isfinite(arr).all():
+            return arr
+    return np.asarray(fallback_scores, dtype=np.float64)
 
-    Parameters
-    ----------
-    limit : int, optional
-        Number of logs to analyze (default all).
-    model_name : str, default "ensemble"
-        One of "ensemble", "isolation_forest", "kmeans", or "autoencoder".
-    """
-    df = load_preprocessed(limit=limit)
-    embeddings = np.stack(df["embedding"].values)
 
-    cfg = _load_config()
+def score_batch_gmm_oov(
+    embeddings: np.ndarray,
+    raw_texts: Sequence[str],
+    *,
+    gmm: GMMDetector,
+    oov: OOVDetector,
+    cfg: dict,
+    log_ids: Optional[Sequence[str]] = None,
+    context_windows: Optional[Sequence[List[str]]] = None,
+    model_name: str = "hybrid",
+) -> List[EventDetectionDetail]:
+    """Score a batch of embeddings and raw log texts using GMM + OOV."""
+    if model_name not in SUPPORTED_MODELS:
+        raise ValueError(
+            f"Unsupported model_name {model_name!r}; expected one of {SUPPORTED_MODELS}"
+        )
+
+    emb_arr = np.asarray(embeddings, dtype=np.float64)
+    if emb_arr.ndim == 1:
+        emb_arr = emb_arr.reshape(1, -1)
+    if emb_arr.ndim != 2 or emb_arr.shape[0] != len(raw_texts):
+        raise ValueError("embeddings rows must match the number of raw_texts")
+    if emb_arr.shape[0] == 0:
+        return []
+
     thresholds = cfg["thresholds"]
-    stats = cfg.get("stats", {})
     norm_thresholds = cfg.get("norm_thresholds", {})
 
-    iso = load_isolation_forest()
-    km = load_kmeans()
-    ae = load_autoencoder(Path(__file__).resolve().parents[1] / "models" / "autoencoder.pkl")
+    gmm_raw = gmm.score_batch(emb_arr)
+    oov_events = [oov.score_one(text) for text in raw_texts]
+    oov_raw = np.asarray(
+        [0.5 * (row["unseen_token_ratio"] + float(row["unseen_template"])) for row in oov_events],
+        dtype=np.float64,
+    )
 
-    # Compute raw scores
-    iso_raw = isolation_forest_score(iso, embeddings)
-    km_raw = kmeans_score(km, embeddings)
-    ae_raw = autoencoder_score(ae, embeddings)
+    gmm_ref = _calibration_reference(cfg, "gmm", gmm_raw)
+    oov_ref = _calibration_reference(cfg, "oov", oov_raw)
+    gmm_cal = _empirical_percentile(gmm_raw, gmm_ref)
+    oov_cal = _empirical_percentile(oov_raw, oov_ref)
+    hybrid_scores = fuse_calibrated_scores(gmm_cal, oov_cal)
 
-    # Compute normalized scores in [0.0, 1.0]
-    iso_min = stats.get("isolation_forest", {}).get("min", float(iso_raw.min()))
-    iso_max = stats.get("isolation_forest", {}).get("max", float(iso_raw.max()))
-    km_min = stats.get("kmeans", {}).get("min", float(km_raw.min()))
-    km_max = stats.get("kmeans", {}).get("max", float(km_raw.max()))
-    ae_min = stats.get("autoencoder", {}).get("min", float(ae_raw.min()))
-    ae_max = stats.get("autoencoder", {}).get("max", float(ae_raw.max()))
+    gmm_raw_thr = float(thresholds["gmm"])
+    oov_raw_thr = float(thresholds["oov"])
+    gmm_norm_thr = float(norm_thresholds.get("gmm", 0.95))
+    oov_norm_thr = float(norm_thresholds.get("oov", 0.95))
+    hybrid_thr = float(cfg.get("consensus_cutoff", thresholds["hybrid"]))
 
-    iso_norm = np.clip((iso_raw - iso_min) / (iso_max - iso_min + 1e-8), 0.0, 1.0)
-    km_norm = np.clip((km_raw - km_min) / (km_max - km_min + 1e-8), 0.0, 1.0)
-    ae_norm = np.clip((ae_raw - ae_min) / (ae_max - ae_min + 1e-8), 0.0, 1.0)
+    details: List[EventDetectionDetail] = []
+    for i, text in enumerate(raw_texts):
+        parsed = parse_log_line(text)
+        log_id = str(log_ids[i]) if log_ids is not None else f"log_{i:07d}"
+        ctx = list(context_windows[i]) if context_windows is not None else [str(text)]
 
-    iso_thr_norm = norm_thresholds.get("isolation_forest", _normalize_score(thresholds["isolation_forest"], iso_min, iso_max))
-    km_thr_norm = norm_thresholds.get("kmeans", _normalize_score(thresholds["kmeans"], km_min, km_max))
-    ae_thr_norm = norm_thresholds.get("autoencoder", _normalize_score(thresholds["autoencoder"], ae_min, ae_max))
-
-    results: List[DetectionResult] = []
-    for i, row in df.iterrows():
-        iso_flag = bool(iso_raw[i] >= thresholds["isolation_forest"])
-        km_flag = bool(km_raw[i] >= thresholds["kmeans"])
-        ae_flag = bool(ae_raw[i] >= thresholds["autoencoder"])
-
-        if model_name == "isolation_forest":
-            is_anomaly = iso_flag
-            score = float(iso_norm[i])
-            thr = float(iso_thr_norm)
-        elif model_name == "autoencoder":
-            is_anomaly = ae_flag
-            score = float(ae_norm[i])
-            thr = float(ae_thr_norm)
-        elif model_name == "kmeans":
-            is_anomaly = km_flag
-            score = float(km_norm[i])
-            thr = float(km_thr_norm)
-        else:  # Ensemble (Majority voting: requires at least 2 models to agree, preventing false alarms)
-            votes = int(iso_flag) + int(km_flag) + int(ae_flag)
-            is_anomaly = bool(votes >= 2)
-            # Max normalized score across detectors
-            score = float(max(iso_norm[i], km_norm[i], ae_norm[i]))
-            # Report average normalized cutoff threshold for consistent scale
-            thr = float((iso_thr_norm + km_thr_norm + ae_thr_norm) / 3.0)
+        if model_name == "gmm":
+            score = float(gmm_cal[i])
+            thr = gmm_norm_thr
+            is_anom = bool(gmm_raw[i] > gmm_raw_thr)
+        elif model_name == "oov":
+            score = float(oov_cal[i])
+            thr = oov_norm_thr
+            is_anom = bool(oov_raw[i] > oov_raw_thr or oov_events[i]["unseen_template"])
+        else:
+            score = float(hybrid_scores[i])
+            thr = hybrid_thr
+            is_anom = bool(score >= thr)
 
         result = DetectionResult(
-            log_id=row["log_id"],
+            log_id=log_id,
             anomaly_score=round(score, 4),
-            is_anomaly=is_anomaly,
+            is_anomaly=is_anom,
             threshold_used=round(thr, 4),
-            context_window=_extract_context(df, i, window=2),
+            context_window=ctx,
         )
-        results.append(result)
+        details.append(
+            EventDetectionDetail(
+                result=result,
+                gmm_raw_score=float(gmm_raw[i]),
+                gmm_calibrated_score=float(gmm_cal[i]),
+                gmm_threshold=gmm_raw_thr,
+                oov_raw_score=float(oov_raw[i]),
+                oov_calibrated_score=float(oov_cal[i]),
+                oov_threshold=oov_raw_thr,
+                unseen_token_ratio=float(oov_events[i]["unseen_token_ratio"]),
+                unseen_template=bool(oov_events[i]["unseen_template"]),
+                template=str(parsed.get("template", "")),
+                hybrid_score=float(hybrid_scores[i]),
+                hybrid_threshold=hybrid_thr,
+            )
+        )
+    return details
 
-    return results
+
+def detect_detailed(
+    limit: Optional[int] = None,
+    model_name: str = "hybrid",
+    *,
+    model_dir: Optional[Path] = None,
+    config_path: Optional[Path] = None,
+) -> List[EventDetectionDetail]:
+    """Run GMM + OOV detection on preprocessed logs and return full details."""
+    df = load_preprocessed(limit=limit)
+    if df.empty:
+        return []
+    if "embedding" not in df.columns or "raw_text" not in df.columns or "log_id" not in df.columns:
+        raise ValueError("Preprocessed dataset must contain 'log_id', 'raw_text', and 'embedding' columns")
+
+    embeddings = np.stack(df["embedding"].values)
+    raw_texts = df["raw_text"].astype(str).tolist()
+    log_ids = df["log_id"].astype(str).tolist()
+    contexts = [_extract_context(df, i, window=2) for i in range(len(df))]
+
+    gmm, oov, cfg = load_models(model_dir=model_dir, config_path=config_path)
+    return score_batch_gmm_oov(
+        embeddings,
+        raw_texts,
+        gmm=gmm,
+        oov=oov,
+        cfg=cfg,
+        log_ids=log_ids,
+        context_windows=contexts,
+        model_name=model_name,
+    )
+
+
+def detect(
+    limit: Optional[int] = None,
+    model_name: str = "hybrid",
+    *,
+    model_dir: Optional[Path] = None,
+    config_path: Optional[Path] = None,
+) -> List[DetectionResult]:
+    """Run GMM + OOV detection on preprocessed data and return DetectionResult objects."""
+    return [
+        detail.result
+        for detail in detect_detailed(
+            limit=limit,
+            model_name=model_name,
+            model_dir=model_dir,
+            config_path=config_path,
+        )
+    ]

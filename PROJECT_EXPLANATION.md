@@ -12,7 +12,7 @@
 | Role | Team Member | USN | Core Ownership |
 |---|---|---|---|
 | **Member 1 — Data & Preprocessing Lead** | Abhilash Hiremath | `1BY24AI002` | HDFS acquisition, Log sanitization, `sentence-transformers` embeddings, synthetic fault injector (`src/ingestion`, `src/preprocessing`, `data/`) |
-| **Member 2 — ML Detection Lead** | Shrikrishna R Prabhu | `1BY24AI157` | Isolation Forest, Autoencoder, K-Means ensemble, threshold calibration & evaluation (`src/detection`, `src/models/`) |
+| **Member 2 — ML Detection Lead** | Shrikrishna R Prabhu | `1BY24AI157` | GMM density detector, Out-of-Vocabulary (OOV) detector, hybrid percentile calibration & evaluation (`src/detection`, `src/models/`) |
 | **Member 3 — LLM / RAG Lead** | Deepak Suresh Naik | `1BY24AI037` | Context window aggregator, structured prompt engineering, local Ollama / API LLM client (`src/llm/`) |
 | **Member 4 — Integration & Dashboard Lead** | Vishnu Karanth A | `1BY24AI191` | Streamlit interactive UI, administrator feedback loop, end-to-end integration pipeline (`src/dashboard/`, `tests/`) |
 
@@ -89,14 +89,14 @@ In production environments, servers do not wait for an engineer to upload log fi
                  │ 3. Multi-Model Inference (<0.2ms)
                  ▼
   ┌────────────────────────────────────────────────────────────────────────┐
-  │ 🤖 STAGE 1B: MULTI-MODEL CONSENSUS ENSEMBLE                            │
-  │ • Model 1: Isolation Forest (Tree isolation depth)                     │
-  │ • Model 2: K-Means (Distance from normal cluster centroids)            │
-  │ • Model 3: Autoencoder (Reconstruction error bottleneck)               │
-  │ • Consensus Rule: Declared an Anomaly ONLY if votes >= 2 out of 3      │
+  │ 🤖 STAGE 1B: GMM + OOV HYBRID ANOMALY DETECTOR                         │
+  │ • Detector 1: Gaussian Mixture Model (Diagonal-covariance density NLL) │
+  │ • Detector 2: Out-of-Vocabulary (OOV) unseen token & template novelty  │
+  │ • Decision Rule: Empirical mid-rank percentiles fused with equal       │
+  │   weight: (gmm_percentile + oov_percentile) / 2.0 >= hybrid_threshold  │
   └────────────────────────────────────────────────────────────────────────┘
          │                                         │
-         │ (votes < 2)                             │ (votes >= 2: ANOMALY CONFIRMED!)
+         │ (below threshold)                       │ (above threshold: ANOMALY!)
          ▼                                         ▼
   [Normal Log Event]               ┌──────────────────────────────────────────────┐
   Passed quietly to stream         │ 📦 STAGE 1C: 5-LOG TEMPORAL CONTEXT PACKAGING│
@@ -150,12 +150,11 @@ In production environments, servers do not wait for an engineer to upload log fi
 * The sanitized template is converted into a 384-dimensional dense semantic vector via `src/preprocessing/vectorizer.py`.
 * An in-memory cache ensures that previously seen log templates are vectorized in **microseconds** without re-running the neural model.
 
-#### 3. Multi-Model Consensus Evaluation (<0.2ms)
-* The 384-dimensional vector is scored against three pre-calibrated unsupervised models simultaneously:
-  1. **Isolation Forest** checks how quickly the vector is isolated in random decision trees.
-  2. **K-Means** checks the Euclidean distance to the nearest normal traffic cluster centroid.
-  3. **Autoencoder** attempts to reconstruct the 384-dim vector from a 32-dim latent bottleneck and measures the Mean Squared Error (MSE).
-* **Majority Voting**: An alert is triggered only if **at least 2 out of the 3 models agree** that their individual thresholds were exceeded. This cuts statistical noise down to an 8.4% incident rate.
+#### 3. GMM + OOV Hybrid Evaluation
+* Incoming log events are scored by the two active detectors:
+  1. **Gaussian Mixture Model (`GMMDetector`)** computes negative log-likelihood (NLL) over the 384-dimensional log embedding (optionally reduced via PCA inside `GMMDetector`). Higher NLL indicates lower density under the normal traffic distribution.
+  2. **Out-of-Vocabulary Detector (`OOVDetector`)** measures `unseen_token_ratio` and `unseen_template` against normal training vocabulary/templates, producing `0.5 * (unseen_token_ratio + float(unseen_template))`.
+* **Combined Decision Rule**: Both raw scores are mapped to `[0, 1]` empirical mid-rank percentiles against the held-out calibration reference distributions (`_empirical_percentile`), then fused with equal weight (`fuse_calibrated_scores`: `(gmm_percentile + oov_percentile) / 2.0`). An event is flagged as anomalous when the fused score meets or exceeds the calibrated `hybrid` threshold (adaptable via administrator feedback).
 
 #### 4. The 5-Log Temporal Context Window
 * A single error log rarely explains why a server crashed. The critical root cause usually happened seconds earlier (e.g., a memory allocation burst or connection pool exhaustion).
@@ -234,25 +233,20 @@ We created a live generator in `src/ingestion/fault_injector.py` that emits norm
 
 ## 🤖 The Detection Models (Stage 1)
 
-Member 2's detection engine combines three complementary unsupervised algorithms:
+Member 2's active detection engine uses **ONLY** two complementary unsupervised detectors:
 
-### 1. Isolation Forest (Baseline Model)
-* **How it works**: Instead of modeling what normal data looks like, it isolates anomalies directly. It creates random decision trees that partition the 384-dimensional space.
-* **The Intuition**: Outliers and anomalies are few and structurally different, so they get isolated in very few tree splits (shallow depth). Normal points require many splits to be isolated.
-* **Score**: Inverted path length. Short path = High anomaly score.
+### 1. Gaussian Mixture Model (`GMMDetector`)
+* **How it works**: Fits a diagonal-covariance Gaussian Mixture Model (`n_components=3`, with optional internal PCA dimensionality reduction) on normal training vectors.
+* **Score**: Negative log-likelihood (`-score_samples`). Higher values indicate observations that fall in low-density regions of the normal log distribution.
 
-### 2. Autoencoder (Reconstruction Model)
-* **How it works**: A neural compression model with a bottleneck:
-  $$\text{Input (384D)} \xrightarrow{\text{Encoder}} \text{Latent Bottleneck (32D)} \xrightarrow{\text{Decoder}} \text{Reconstructed Output (384D)}$$
-* **The Intuition**: Trained strictly on normal logs to minimize reconstruction error (Mean Squared Error). When an abnormal log arrives, the bottleneck cannot represent its unfamiliar pattern, causing a high reconstruction error $\implies$ Anomaly!
+### 2. Out-of-Vocabulary Detector (`OOVDetector`)
+* **How it works**: Builds a vocabulary of known message tokens and sanitized event templates from normal training logs only.
+* **Score**: Combines `unseen_token_ratio` and `unseen_template` (`0.5 * (unseen_token_ratio + float(unseen_template))`) to catch previously unseen log patterns and vocabulary drift.
 
-### 3. K-Means Clustering
-* **How it works**: Partitions normal log embeddings into $K=10$ spatial cluster centroids.
-* **The Intuition**: Normal logs land very close to a centroid. Any log whose Euclidean distance to its closest centroid exceeds the threshold is flagged as an outlier.
-
-### 4. Majority Voting Ensemble
-* Individual models each have slight false-positive tendencies. 
-* To eliminate noise, our ensemble requires **at least 2 out of 3 models to agree** before declaring an incident, reducing false alerts down to a realistic **8.4%**.
+### 3. Combined GMM + OOV Fusion
+* Raw GMM and OOV scores are converted to `[0, 1]` empirical mid-rank percentiles using normal calibration-split reference scores (`_empirical_percentile`), then averaged with equal weight:
+  $$\text{Hybrid Score} = \frac{\text{GMM Percentile} + \text{OOV Percentile}}{2}$$
+* An event is flagged when $\text{Hybrid Score} \ge \text{threshold}$.
 
 ---
 
@@ -319,27 +313,25 @@ All components communicate strictly via standardized Pydantic schemas in `src/sc
 
 ## 📊 Current Project Status & Model Performance
 
-Evaluated against the ground-truth benchmark labels from **LogHub HDFS_v1** (`10,000` logs: `9,587` Normal, `413` Anomalous):
+Leakage-safe evaluation on **LogHub HDFS_v1** (`HDFS_v1/preprocessed/Event_occurrence_matrix.csv` with separate `anomaly_label.csv`, deterministic 60/20/20 fit/calibration/test split, 99th-percentile calibration on normal calibration blocks only):
 
 ```text
 =====================================================================================
-      AI-DRIVEN INFRASTRUCTURE MONITORING - MODEL PERFORMANCE REPORT
+      GMM + OOV LOG ANOMALY DETECTION - LEAKAGE-SAFE EVALUATION
 =====================================================================================
-Dataset Split: 10,000 logs total | 9,587 Normal (95.9%) | 413 Anomaly (4.1%)
--------------------------------------------------------------------------------------
-Model Name                   | Precision | Recall   | F1-Score | Accuracy | ROC-AUC 
--------------------------------------------------------------------------------------
-Isolation Forest (Baseline)  |    10.83% |   58.60% |   18.28% |   78.37% |   73.40%
-Autoencoder (PCA)            |     1.76% |    2.18% |    1.95% |   90.94% |   68.67%
-K-Means Clustering           |     2.02% |    3.15% |    2.46% |   89.68% |   68.61%
-Ensemble (Majority Vote)     |     1.78% |    2.18% |    1.96% |   90.99% |   73.40%
+Thresholds were calibrated from normal calibration blocks only.
+           precision  recall     f1  pr_auc  false_positives  false_negatives  threshold  inference_seconds  inference_ms_per_block
+detector
+GMM only      0.7811  1.0000 0.8771  0.9903              936                0  -115.7608             0.0568                  0.0005
+OOV only      1.0000  0.2263 0.3691  0.2488                0             2584     0.0000             0.0325                  0.0003
+GMM + OOV     0.7811  1.0000 0.8771  0.9905              936                0     0.7452             0.1188                  0.0010
 =====================================================================================
 ```
 
-### 🎓 How to Interpret and Defend These Numbers in Viva:
-1. **Isolation Forest caught 58.60% of all anomalies** with an **ROC-AUC of 73.40%** without ever seeing a single training label (completely unsupervised).
-2. **Why is Precision lower in unsupervised log monitoring?** In HDFS benchmark data, labels are assigned at the coarse **Block level**, not line-by-line. If a block experienced an error on log line #10, all 10 preceding lines carry the anomaly label even if the first 9 lines are routine informational events.
-3. **The Value of Stage 2 (LLM Doctor)**: Because unsupervised models cast a wide net with high recall, the LLM reads the surrounding 5-log context window to filter out false alarms and explain genuine incidents to administrators.
+### 🎓 Key Takeaways:
+1. **Leakage-Safe Separation**: Model fitting and threshold calibration use normal blocks from the training/calibration partitions only; test labels are read only after all scores and thresholds are finalized.
+2. **Complementary Signals**: GMM captures statistical deviations in event distributions (high recall and PR-AUC), while OOV flags strictly unseen templates/tokens with zero false positives on known patterns.
+3. **The Value of Stage 2 (LLM Doctor)**: When an anomaly is flagged, the LLM reads the surrounding 5-log context window to filter out benign operational shifts and explain genuine incidents to administrators.
 
 ---
 
@@ -377,17 +369,17 @@ Mini Project/
 │   │   └── pipeline.py                # Preprocessing coordinator -> exports JSONL & NPZ
 │   ├── detection/
 │   │   ├── data_loader.py             # Optimized lazy loader for preprocessed records
-│   │   ├── baseline.py                # Isolation Forest & K-Means clustering models
-│   │   ├── autoencoder.py             # PCA-based reconstruction error anomaly detector
+│   │   ├── gmm.py                     # Gaussian Mixture Model (GMMDetector)
+│   │   ├── oov.py                     # Out-of-Vocabulary detector (OOVDetector)
+│   │   ├── hybrid_evaluation.py       # Leakage-safe GMM + OOV calibration & evaluation
 │   │   ├── threshold.py               # Percentile-based cut-off selector
-│   │   ├── train.py                   # Model trainer & threshold calibrator
-│   │   ├── infer.py                   # Anomaly scorer & context window extractor (Contract A.2)
-│   │   └── evaluate.py                # Quantitative evaluation metric calculator
+│   │   ├── train.py                   # GMM + OOV trainer & threshold calibrator
+│   │   ├── infer.py                   # GMM + OOV anomaly scorer & context extractor (Contract A.2)
+│   │   └── evaluate.py                # Quantitative evaluation runner
 │   ├── models/
-│   │   ├── config.json                # Calibrated thresholds & normalization statistics
-│   │   ├── isolation_forest.joblib    # Serialized Isolation Forest weights
-│   │   ├── kmeans.joblib              # Serialized K-Means cluster centers
-│   │   └── autoencoder.pkl            # Serialized Autoencoder weights
+│   │   ├── config.json                # Calibrated GMM + OOV thresholds & references
+│   │   ├── gmm.joblib                 # Serialized GMMDetector
+│   │   └── oov.joblib                 # Serialized OOVDetector
 │   ├── llm/                           # Phase 2: LLM context reasoning & prompts [Member 3]
 │   └── dashboard/                     # Phase 2: Streamlit web interface [Member 4]
 │
@@ -459,7 +451,7 @@ python -m src.detection.train
 
 All modules across all 4 team roles are completely implemented, integrated, and verified:
 * **Member 1 (Data & Preprocessing — Abhilash)**: Drain3 log parsing, 384D embedding vectorizer, HDFS dataset pipeline, and synthetic fault injector (`src/preprocessing`, `src/ingestion`).
-* **Member 2 (ML Detection — Shrikrishna / Chandan)**: Isolation Forest, K-Means, Autoencoder models, dynamic threshold calibration, and multi-model consensus ensemble (`votes >= 2`) (`src/detection`, `src/models`).
+* **Member 2 (ML Detection — Shrikrishna / Chandan)**: Gaussian Mixture Model (`GMMDetector`), Out-of-Vocabulary (`OOVDetector`), empirical percentile calibration, and equal-weight score fusion (`src/detection`, `src/models`).
 * **Member 3 (LLM & Remediation — Deepak)**: Structured prompt engineering, Groq cloud LLM integration (`openai/gpt-oss-20b`), offline SRE heuristic fallback, and incident diagnosis (`src/llm`).
 * **Member 4 (Dashboard & Integration — Vishnu)**: Streamlit interactive UI, real-time autonomous observer, live CPU/RAM telemetry, active benchmark queue, and closed-loop feedback threshold adaptation (`src/dashboard`).
 
