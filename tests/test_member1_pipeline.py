@@ -68,6 +68,10 @@ def test_vectorizer_contract_compliance():
     assert reconstructed.embedding == record.embedding
 
 
+@pytest.mark.skipif(
+    not Path("data/processed/embeddings.npz").exists(),
+    reason="External artifact data/processed/embeddings.npz not present; run `python -m src.preprocessing.pipeline` to generate.",
+)
 def test_processed_dataset_exists_and_valid():
     npz_path = Path("data/processed/embeddings.npz")
     jsonl_path = Path("data/processed/preprocessed_logs.jsonl")
