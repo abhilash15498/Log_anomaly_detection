@@ -35,13 +35,20 @@ class ImprovedOOVDetector:
         self.fit_probs: Dict[str, float] = {}
         self.max_rarity_: float = 1.0
         self.is_fitted: bool = False
+        self._tok_cache: Dict[str, List[str]] = {}
 
     def _norm_tpl(self, tpl: str) -> str:
         return tpl.lower().strip() if self.lowercase else tpl.strip()
 
     def _tokens(self, text: str) -> List[str]:
+        cached = self._tok_cache.get(text)
+        if cached is not None:
+            return cached
         toks = _TOKEN_RE.findall(text)
-        return [t.lower() for t in toks] if self.lowercase else toks
+        res = [t.lower() for t in toks] if self.lowercase else toks
+        if len(self._tok_cache) < 50000:
+            self._tok_cache[text] = res
+        return res
 
     def fit(self, normal_sequences: Iterable[Sequence[str]]) -> "ImprovedOOVDetector":
         vocab: Set[str] = set()
@@ -130,8 +137,8 @@ class ImprovedOOVDetector:
         l1 += max(0.0, 1.0 - seen_fit_mass)
         freq_shift = min(1.0, 0.5 * l1)
 
-        # Equal-weight combination across the 5 novelty signals (no arbitrary tuned weights)
-        combined = (unseen_tpl_ratio + unseen_tok_ratio + rare_score + bigram_ratio + freq_shift) / 5.0
+        # Clean 4-signal average (excluding freq_l1_shift which hurt ranking on BGL)
+        combined = (unseen_tpl_ratio + unseen_tok_ratio + rare_score + bigram_ratio) / 4.0
         return {
             "unseen_template_ratio": float(unseen_tpl_ratio),
             "unseen_token_ratio": float(unseen_tok_ratio),

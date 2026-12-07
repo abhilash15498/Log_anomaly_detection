@@ -140,17 +140,19 @@ def select_best_gmm(
         cov_types.append("full")
 
     pca_options: List[Optional[int]] = [None]
-    if n_features > 32 and n_samples > 64:
-        pca_options.append(32)
+    if n_features > 64 and n_samples > 128:
+        pca_options.extend([32, 64])
+    elif n_features > 32 and n_samples > 64:
+        pca_options.extend([16, 32])
     elif n_features > 16 and n_samples > 32:
         pca_options.append(16)
 
     candidates: List[GMMConfigCandidate] = []
-    for k in (2, 3, 5):
+    for k in (1, 2, 3, 5, 8):
         if k > n_samples:
             continue
         for cov in cov_types:
-            for reg in (1e-5, 1e-3):
+            for reg in (1e-6, 1e-4, 1e-2):
                 for use_scaler in (False, True):
                     for pca_dim in pca_options:
                         candidates.append(GMMConfigCandidate(k, cov, reg, use_scaler, pca_dim))

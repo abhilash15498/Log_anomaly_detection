@@ -82,6 +82,7 @@ def load_bgl_sessions(
     log_path: Path = PROJECT_ROOT / "data" / "raw" / "BGL" / "BGL.log",
     *,
     window_seconds: int = 300,
+    max_records: Optional[int] = None,
 ) -> DatasetSessionData:
     """Parse BGL.log into chronological fixed-time windows (default 5 min = 300s).
 
@@ -104,6 +105,8 @@ def load_bgl_sessions(
 
     with open(log_path, "r", encoding="utf-8", errors="ignore") as f:
         for line in f:
+            if max_records is not None and total_lines >= max_records:
+                break
             line = line.rstrip("\r\n")
             if not line:
                 continue
