@@ -20,6 +20,7 @@ from sklearn.metrics import (
 )
 
 from src.detection.adaptation import AdaptationBudget
+from src.detection.coreset_replay import compute_replay_coverage, select_replay_indices
 from src.detection.disagreement import compute_priority_scores
 from src.detection.drift_monitor import DriftMonitor
 from src.detection.gmm_improved import ImprovedGMMDetector
@@ -213,6 +214,7 @@ def run_bgl_continual_method(
     use_historical_retention: bool = True,
     use_rollback: bool = True,
     use_budget: bool = True,
+    replay_strategy: str = "tail_slicing",
 ) -> Dict[str, object]:
     """Run one continual adaptation method on chronological BGL stream [8696, 14494)."""
     ad_budget = budget or AdaptationBudget(
@@ -245,6 +247,8 @@ def run_bgl_continual_method(
     verif_samples_total = 0
     adapt_times: List[float] = []
     adapt_mems: List[float] = []
+    replay_times: List[float] = []
+    coverage_logs: List[Dict[str, float]] = []
     infer_times: List[float] = []
     windows_since_update = ad_budget.min_windows_between_updates
 
@@ -314,7 +318,35 @@ def run_bgl_continual_method(
             train_seqs = new_samples
         else:
             max_hist = max(100, ad_budget.max_historical_samples - n_use)
-            train_seqs = state.base_seqs[-max_hist:] + new_samples
+            t_rep = time.perf_counter()
+            if len(state.base_seqs) <= max_hist:
+                hist_seqs = state.base_seqs
+                cov = compute_replay_coverage(
+                    state.base_seqs,
+                    list(range(len(state.base_seqs))),
+                    gmm_model=state.gmm,
+                    X_features=build_count_matrix_from_fit_vocab(state.base_seqs, state.vocab),
+                )
+            else:
+                X_base = build_count_matrix_from_fit_vocab(state.base_seqs, state.vocab)
+                sel_idx = select_replay_indices(
+                    state.base_seqs,
+                    max_samples=max_hist,
+                    strategy=replay_strategy,
+                    gmm_model=state.gmm,
+                    X_features=X_base,
+                    seed=seed,
+                )
+                hist_seqs = [state.base_seqs[int(i)] for i in sel_idx]
+                cov = compute_replay_coverage(
+                    state.base_seqs,
+                    sel_idx,
+                    gmm_model=state.gmm,
+                    X_features=X_base,
+                )
+            replay_times.append(time.perf_counter() - t_rep)
+            coverage_logs.append(cov)
+            train_seqs = hist_seqs + new_samples
 
         # Separate candidate calibration set (never protected set!)
         cand_cal_seqs = cal_tail_seqs + new_samples[: min(50, len(new_samples) // 2)]
@@ -383,8 +415,10 @@ def run_bgl_continual_method(
             "total_infer_s": float(sum(infer_times)),
             "mean_infer_ms_per_chunk": float(1000.0 * np.mean(infer_times)),
             "total_adapt_s": float(sum(adapt_times)),
+            "total_replay_select_s": float(sum(replay_times)),
             "peak_adapt_mb": float(max(adapt_mems)) if adapt_mems else 0.0,
         },
+        "replay_coverage": coverage_logs[-1] if coverage_logs else None,
         "_preds": all_preds,
     }
 

@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from src.detection.coreset_replay import select_replay_indices
 from src.detection.gmm import GMMDetector
 from src.detection.hybrid_evaluation import (
     _calibrate_upper_threshold,
@@ -64,6 +65,7 @@ class SafeAdaptationController:
         max_protected_fpr: float = 0.05,
         calibration_percentile: float = 99.0,
         budget: Optional[AdaptationBudget] = None,
+        replay_strategy: str = "tail_slicing",
     ):
         self.active_gmm = initial_gmm
         self.active_oov = initial_oov
@@ -95,6 +97,7 @@ class SafeAdaptationController:
         self.max_protected_fpr = float(max_protected_fpr)
         self.calibration_percentile = float(calibration_percentile)
         self.budget = budget or AdaptationBudget()
+        self.replay_strategy = str(replay_strategy)
 
         self._verified_features: List[np.ndarray] = []
         self._verified_templates: List[str] = []
@@ -199,8 +202,18 @@ class SafeAdaptationController:
         buf_templates = self._verified_templates[-n_use:]
 
         max_hist = max(1, self.budget.max_historical_samples - n_use)
-        hist_f = self.base_normal_features[-max_hist:]
-        hist_t = self.base_normal_templates[-max_hist:]
+        if len(self.base_normal_features) <= max_hist:
+            hist_f = self.base_normal_features
+            hist_t = self.base_normal_templates
+        else:
+            sel_idx = select_replay_indices(
+                [[t] for t in self.base_normal_templates],
+                max_samples=max_hist,
+                strategy=self.replay_strategy,
+                seed=self.active_gmm.random_state,
+            )
+            hist_f = self.base_normal_features[sel_idx]
+            hist_t = [self.base_normal_templates[i] for i in sel_idx]
         combined_features = np.vstack([hist_f, buf_features])
         combined_templates = hist_t + buf_templates
 
