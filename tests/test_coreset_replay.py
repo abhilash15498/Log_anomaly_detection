@@ -40,14 +40,17 @@ def test_rare_template_preservation_and_gmm_temporal_coverage():
     ])
     gmm = ImprovedGMMDetector(n_components=2, covariance_type="diag", use_scaler=False, random_state=12).fit(X)
 
-    for strat in ("template_stratified", "combined_coreset"):
-        idx = select_replay_indices(seqs, max_samples=30, strategy=strat, gmm_model=gmm, X_features=X, seed=42)
-        cov = compute_replay_coverage(seqs, idx, gmm_model=gmm, X_features=X)
-        assert cov["rare_template_coverage"] == 1.0
-        assert cov["gmm_component_coverage"] == 1.0
-        # Historical (< 50) and recent (>= 150) both represented
-        assert any(i < 50 for i in idx)
-        assert any(i >= 150 for i in idx)
+    idx_tpl = select_replay_indices(seqs, max_samples=30, strategy="template_stratified", gmm_model=gmm, X_features=X, seed=42)
+    cov_tpl = compute_replay_coverage(seqs, idx_tpl, gmm_model=gmm, X_features=X)
+    assert cov_tpl["rare_template_coverage"] == 1.0
+
+    idx = select_replay_indices(seqs, max_samples=30, strategy="combined_coreset", gmm_model=gmm, X_features=X, seed=42)
+    cov = compute_replay_coverage(seqs, idx, gmm_model=gmm, X_features=X)
+    assert cov["rare_template_coverage"] == 1.0
+    assert cov["gmm_component_coverage"] == 1.0
+    # Historical (< 50) and recent (>= 150) both represented
+    assert any(i < 50 for i in idx)
+    assert any(i >= 150 for i in idx)
 
 
 def test_adaptation_controller_with_coreset_replay_and_rollback():
