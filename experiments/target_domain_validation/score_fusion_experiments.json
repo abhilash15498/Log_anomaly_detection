@@ -1,0 +1,464 @@
+{
+  "fusion_experiments": [
+    {
+      "name": "equal_weight",
+      "w_gmm": 0.5,
+      "w_oov": 0.5,
+      "calibration_percentile": 95.0,
+      "val_metrics": {
+        "threshold": 0.76,
+        "fpr": 0.13,
+        "fp_per_1000": 130.0,
+        "precision": 0.7719,
+        "recall": 0.88,
+        "f1": 0.8224,
+        "pr_auc": 0.8831,
+        "confusion_matrix": {
+          "tn": 174,
+          "fp": 26,
+          "fn": 12,
+          "tp": 88
+        },
+        "per_fault_recall": {
+          "fault_A": 1.0,
+          "fault_B": 1.0,
+          "fault_C": 0.6
+        }
+      },
+      "test_metrics": {
+        "threshold": 0.76,
+        "fpr": 0.115,
+        "fp_per_1000": 115.0,
+        "precision": 0.789,
+        "recall": 0.86,
+        "f1": 0.823,
+        "pr_auc": 0.8821,
+        "confusion_matrix": {
+          "tn": 354,
+          "fp": 46,
+          "fn": 28,
+          "tp": 172
+        },
+        "per_fault_recall": {
+          "fault_A": 1.0,
+          "fault_B": 1.0,
+          "fault_C": 0.6
+        }
+      }
+    },
+    {
+      "name": "gmm_dominant",
+      "w_gmm": 0.75,
+      "w_oov": 0.25,
+      "calibration_percentile": 95.0,
+      "val_metrics": {
+        "threshold": 0.8579,
+        "fpr": 0.065,
+        "fp_per_1000": 65.0,
+        "precision": 0.6829,
+        "recall": 0.28,
+        "f1": 0.3972,
+        "pr_auc": 0.6981,
+        "confusion_matrix": {
+          "tn": 187,
+          "fp": 13,
+          "fn": 72,
+          "tp": 28
+        },
+        "per_fault_recall": {
+          "fault_A": 0.4,
+          "fault_B": 0.4,
+          "fault_C": 0.0
+        }
+      },
+      "test_metrics": {
+        "threshold": 0.8579,
+        "fpr": 0.065,
+        "fp_per_1000": 65.0,
+        "precision": 0.6667,
+        "recall": 0.26,
+        "f1": 0.3741,
+        "pr_auc": 0.6964,
+        "confusion_matrix": {
+          "tn": 374,
+          "fp": 26,
+          "fn": 148,
+          "tp": 52
+        },
+        "per_fault_recall": {
+          "fault_A": 0.4,
+          "fault_B": 0.4,
+          "fault_C": 0.0
+        }
+      }
+    },
+    {
+      "name": "oov_dominant",
+      "w_gmm": 0.25,
+      "w_oov": 0.75,
+      "calibration_percentile": 95.0,
+      "val_metrics": {
+        "threshold": 0.8258,
+        "fpr": 0.085,
+        "fp_per_1000": 85.0,
+        "precision": 0.8468,
+        "recall": 0.94,
+        "f1": 0.891,
+        "pr_auc": 0.984,
+        "confusion_matrix": {
+          "tn": 183,
+          "fp": 17,
+          "fn": 6,
+          "tp": 94
+        },
+        "per_fault_recall": {
+          "fault_A": 1.0,
+          "fault_B": 1.0,
+          "fault_C": 0.8
+        }
+      },
+      "test_metrics": {
+        "threshold": 0.8258,
+        "fpr": 0.1125,
+        "fp_per_1000": 112.5,
+        "precision": 0.8052,
+        "recall": 0.93,
+        "f1": 0.8631,
+        "pr_auc": 0.9791,
+        "confusion_matrix": {
+          "tn": 355,
+          "fp": 45,
+          "fn": 14,
+          "tp": 186
+        },
+        "per_fault_recall": {
+          "fault_A": 1.0,
+          "fault_B": 1.0,
+          "fault_C": 0.8
+        }
+      }
+    },
+    {
+      "name": "val_w_0.1_0.9",
+      "w_gmm": 0.1,
+      "w_oov": 0.9,
+      "calibration_percentile": 95.0,
+      "val_metrics": {
+        "threshold": 0.8675,
+        "fpr": 0.085,
+        "fp_per_1000": 85.0,
+        "precision": 0.8547,
+        "recall": 1.0,
+        "f1": 0.9217,
+        "pr_auc": 1.0,
+        "confusion_matrix": {
+          "tn": 183,
+          "fp": 17,
+          "fn": 0,
+          "tp": 100
+        },
+        "per_fault_recall": {
+          "fault_A": 1.0,
+          "fault_B": 1.0,
+          "fault_C": 1.0
+        }
+      },
+      "test_metrics": {
+        "threshold": 0.8675,
+        "fpr": 0.1125,
+        "fp_per_1000": 112.5,
+        "precision": 0.8163,
+        "recall": 1.0,
+        "f1": 0.8989,
+        "pr_auc": 1.0,
+        "confusion_matrix": {
+          "tn": 355,
+          "fp": 45,
+          "fn": 0,
+          "tp": 200
+        },
+        "per_fault_recall": {
+          "fault_A": 1.0,
+          "fault_B": 1.0,
+          "fault_C": 1.0
+        }
+      }
+    },
+    {
+      "name": "val_w_0.2_0.8",
+      "w_gmm": 0.2,
+      "w_oov": 0.8,
+      "calibration_percentile": 95.0,
+      "val_metrics": {
+        "threshold": 0.8563,
+        "fpr": 0.085,
+        "fp_per_1000": 85.0,
+        "precision": 0.8468,
+        "recall": 0.94,
+        "f1": 0.891,
+        "pr_auc": 0.9913,
+        "confusion_matrix": {
+          "tn": 183,
+          "fp": 17,
+          "fn": 6,
+          "tp": 94
+        },
+        "per_fault_recall": {
+          "fault_A": 1.0,
+          "fault_B": 1.0,
+          "fault_C": 0.8
+        }
+      },
+      "test_metrics": {
+        "threshold": 0.8563,
+        "fpr": 0.1125,
+        "fp_per_1000": 112.5,
+        "precision": 0.8052,
+        "recall": 0.93,
+        "f1": 0.8631,
+        "pr_auc": 0.9871,
+        "confusion_matrix": {
+          "tn": 355,
+          "fp": 45,
+          "fn": 14,
+          "tp": 186
+        },
+        "per_fault_recall": {
+          "fault_A": 1.0,
+          "fault_B": 1.0,
+          "fault_C": 0.8
+        }
+      }
+    },
+    {
+      "name": "val_w_0.3_0.7",
+      "w_gmm": 0.3,
+      "w_oov": 0.7,
+      "calibration_percentile": 95.0,
+      "val_metrics": {
+        "threshold": 0.7953,
+        "fpr": 0.085,
+        "fp_per_1000": 85.0,
+        "precision": 0.8468,
+        "recall": 0.94,
+        "f1": 0.891,
+        "pr_auc": 0.9505,
+        "confusion_matrix": {
+          "tn": 183,
+          "fp": 17,
+          "fn": 6,
+          "tp": 94
+        },
+        "per_fault_recall": {
+          "fault_A": 1.0,
+          "fault_B": 1.0,
+          "fault_C": 0.8
+        }
+      },
+      "test_metrics": {
+        "threshold": 0.7953,
+        "fpr": 0.1125,
+        "fp_per_1000": 112.5,
+        "precision": 0.8052,
+        "recall": 0.93,
+        "f1": 0.8631,
+        "pr_auc": 0.9449,
+        "confusion_matrix": {
+          "tn": 355,
+          "fp": 45,
+          "fn": 14,
+          "tp": 186
+        },
+        "per_fault_recall": {
+          "fault_A": 1.0,
+          "fault_B": 1.0,
+          "fault_C": 0.8
+        }
+      }
+    },
+    {
+      "name": "val_w_0.4_0.6",
+      "w_gmm": 0.4,
+      "w_oov": 0.6,
+      "calibration_percentile": 95.0,
+      "val_metrics": {
+        "threshold": 0.7477,
+        "fpr": 0.13,
+        "fp_per_1000": 130.0,
+        "precision": 0.7833,
+        "recall": 0.94,
+        "f1": 0.8545,
+        "pr_auc": 0.8889,
+        "confusion_matrix": {
+          "tn": 174,
+          "fp": 26,
+          "fn": 6,
+          "tp": 94
+        },
+        "per_fault_recall": {
+          "fault_A": 1.0,
+          "fault_B": 1.0,
+          "fault_C": 0.8
+        }
+      },
+      "test_metrics": {
+        "threshold": 0.7477,
+        "fpr": 0.115,
+        "fp_per_1000": 115.0,
+        "precision": 0.8017,
+        "recall": 0.93,
+        "f1": 0.8611,
+        "pr_auc": 0.8888,
+        "confusion_matrix": {
+          "tn": 354,
+          "fp": 46,
+          "fn": 14,
+          "tp": 186
+        },
+        "per_fault_recall": {
+          "fault_A": 1.0,
+          "fault_B": 1.0,
+          "fault_C": 0.8
+        }
+      }
+    },
+    {
+      "name": "val_w_0.6_0.4",
+      "w_gmm": 0.6,
+      "w_oov": 0.4,
+      "calibration_percentile": 95.0,
+      "val_metrics": {
+        "threshold": 0.7897,
+        "fpr": 0.065,
+        "fp_per_1000": 65.0,
+        "precision": 0.7593,
+        "recall": 0.41,
+        "f1": 0.5325,
+        "pr_auc": 0.8228,
+        "confusion_matrix": {
+          "tn": 187,
+          "fp": 13,
+          "fn": 59,
+          "tp": 41
+        },
+        "per_fault_recall": {
+          "fault_A": 0.6,
+          "fault_B": 0.4,
+          "fault_C": 0.2
+        }
+      },
+      "test_metrics": {
+        "threshold": 0.7897,
+        "fpr": 0.065,
+        "fp_per_1000": 65.0,
+        "precision": 0.75,
+        "recall": 0.39,
+        "f1": 0.5132,
+        "pr_auc": 0.8161,
+        "confusion_matrix": {
+          "tn": 374,
+          "fp": 26,
+          "fn": 122,
+          "tp": 78
+        },
+        "per_fault_recall": {
+          "fault_A": 0.6,
+          "fault_B": 0.4,
+          "fault_C": 0.2
+        }
+      }
+    },
+    {
+      "name": "val_w_0.7_0.3",
+      "w_gmm": 0.7,
+      "w_oov": 0.3,
+      "calibration_percentile": 95.0,
+      "val_metrics": {
+        "threshold": 0.8352,
+        "fpr": 0.065,
+        "fp_per_1000": 65.0,
+        "precision": 0.7234,
+        "recall": 0.34,
+        "f1": 0.4626,
+        "pr_auc": 0.7163,
+        "confusion_matrix": {
+          "tn": 187,
+          "fp": 13,
+          "fn": 66,
+          "tp": 34
+        },
+        "per_fault_recall": {
+          "fault_A": 0.4,
+          "fault_B": 0.4,
+          "fault_C": 0.2
+        }
+      },
+      "test_metrics": {
+        "threshold": 0.8352,
+        "fpr": 0.065,
+        "fp_per_1000": 65.0,
+        "precision": 0.7174,
+        "recall": 0.33,
+        "f1": 0.4521,
+        "pr_auc": 0.7254,
+        "confusion_matrix": {
+          "tn": 374,
+          "fp": 26,
+          "fn": 134,
+          "tp": 66
+        },
+        "per_fault_recall": {
+          "fault_A": 0.4,
+          "fault_B": 0.4,
+          "fault_C": 0.2
+        }
+      }
+    }
+  ],
+  "validation_selected_fusion": {
+    "name": "val_w_0.1_0.9",
+    "w_gmm": 0.1,
+    "w_oov": 0.9,
+    "calibration_percentile": 99.0,
+    "val_metrics": {
+      "threshold": 0.9173,
+      "fpr": 0.02,
+      "fp_per_1000": 20.0,
+      "precision": 0.9615,
+      "recall": 1.0,
+      "f1": 0.9804,
+      "pr_auc": 1.0,
+      "confusion_matrix": {
+        "tn": 196,
+        "fp": 4,
+        "fn": 0,
+        "tp": 100
+      },
+      "per_fault_recall": {
+        "fault_A": 1.0,
+        "fault_B": 1.0,
+        "fault_C": 1.0
+      }
+    },
+    "test_metrics": {
+      "threshold": 0.9173,
+      "fpr": 0.0525,
+      "fp_per_1000": 52.5,
+      "precision": 0.905,
+      "recall": 1.0,
+      "f1": 0.9501,
+      "pr_auc": 1.0,
+      "confusion_matrix": {
+        "tn": 379,
+        "fp": 21,
+        "fn": 0,
+        "tp": 200
+      },
+      "per_fault_recall": {
+        "fault_A": 1.0,
+        "fault_B": 1.0,
+        "fault_C": 1.0
+      }
+    }
+  }
+}

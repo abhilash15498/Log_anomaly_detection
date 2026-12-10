@@ -183,7 +183,13 @@ pip install -r requirements.txt
 - [Target-Domain Results](docs/TARGET_DOMAIN_RESULTS.md)
 - [Drift Monitor Audit](docs/DRIFT_MONITOR_AUDIT.md)
 - [Live System Validation](docs/LIVE_SYSTEM_VALIDATION.md)
+- [Threshold Optimization](docs/THRESHOLD_OPTIMIZATION.md)
+- [Score Fusion Experiments](docs/SCORE_FUSION_EXPERIMENTS.md)
+- [Final Validation Results](docs/FINAL_VALIDATION_RESULTS.md)
+- [Clean-Clone Setup Guide](docs/CLEAN_CLONE_SETUP.md)
 
 ### 5. Domain Separation: HDFS Benchmark vs Microservice Target Domain
 - **HDFS Benchmark (`src/models/`, `models/HDFS/`)**: Preserved for academic HDFS block-level evaluation (F1 `0.9791`, PR-AUC `0.9909` with Combination-OOV v2).
-- **Microservice Target Domain (`models/microservice/`)**: Calibrated on normal microservice traffic (`python -m src.detection.target_domain_validation`) for live infrastructure monitoring: Normal-only FPR `0.0400` (40.0 FP/1k), Precision `0.8933`, Recall `0.6700`, F1 `0.7657`, PR-AUC `0.9557`, `0` false drift alarms on normal baseline.
+- **Microservice Target Domain (`models/microservice/`)**: Regenerated via `python -m src.detection.target_domain_validation` (validation-selected fusion `0.10 GMM + 0.90 OOV`, `99.0th` pct threshold `0.9173`):
+  - **Seed 42 Production Model**: Normal-only FPR `0.0525`, Precision `0.9050`, Recall `1.0000`, F1 `0.9501`, PR-AUC `1.0000` (Fault A/B/C Recall `1.00 / 1.00 / 1.00`, `0` false drift alarms on normal baseline).
+  - **Multi-Seed (`42, 7, 13`)**: F1 `0.9293 ± 0.0220`, Recall `1.0000 ± 0.0000`, PR-AUC `0.9727 ± 0.0387`, FPR `0.0767 ± 0.0258`.

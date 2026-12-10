@@ -143,7 +143,17 @@ def score_batch_gmm_oov(
     oov_ref = _calibration_reference(cfg, "oov", oov_raw)
     gmm_cal = _empirical_percentile(gmm_raw, gmm_ref)
     oov_cal = _empirical_percentile(oov_raw, oov_ref)
-    hybrid_scores = fuse_calibrated_scores(gmm_cal, oov_cal)
+    fw = cfg.get("fusion_weights")
+    if isinstance(fw, dict) and "gmm" in fw and "oov" in fw:
+        w_g = float(fw["gmm"])
+        w_o = float(fw["oov"])
+        total_w = w_g + w_o
+        if total_w > 0:
+            hybrid_scores = (w_g * gmm_cal + w_o * oov_cal) / total_w
+        else:
+            hybrid_scores = fuse_calibrated_scores(gmm_cal, oov_cal)
+    else:
+        hybrid_scores = fuse_calibrated_scores(gmm_cal, oov_cal)
 
     gmm_raw_thr = float(thresholds["gmm"])
     oov_raw_thr = float(thresholds["oov"])

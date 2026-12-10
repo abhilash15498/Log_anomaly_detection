@@ -20,14 +20,14 @@ HDFS_REGEX = re.compile(
 # Regex pattern for standard synthetic/server log format:
 # Example: "2026-10-06T08:50:00.123Z [ERROR] [order-service]: OutOfMemoryError..."
 STANDARD_REGEX = re.compile(
-    r'^(?P<timestamp>\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z)?)\s+\[(?P<level>[A-Z]+)\]\s+\[(?P<source>[\w\.\-]+)\]:\s+(?P<message>.*)$'
+    r'^(?P<timestamp>\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?)\s+\[(?P<level>[A-Z]+)\]\s+\[(?P<source>[\w\.\-]+)\]:\s+(?P<message>.*)$'
 )
 
 # Sanitization regular expressions
 BLOCK_REGEX = re.compile(r'blk_[-0-9]+')
 IP_REGEX = re.compile(r'/(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?')
 HEX_REGEX = re.compile(r'0x[0-9a-fA-F]+')
-NUMBER_REGEX = re.compile(r'\b\d+\b')
+NUMBER_REGEX = re.compile(r'(?:\b|(?<=_))\d+(?:\b|(?=ms\b))')
 
 
 def parse_hdfs_timestamp(date_str: str, time_str: str) -> str:

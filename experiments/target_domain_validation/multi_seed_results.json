@@ -1,0 +1,185 @@
+{
+  "seeds": [
+    42,
+    7,
+    13
+  ],
+  "runs": [
+    {
+      "dataset_counts": {
+        "fit_normal": 1200,
+        "cal_normal": 300,
+        "protected_normal": 200,
+        "val_selection": 300,
+        "test_stream": 600
+      },
+      "test_total": 600,
+      "test_normal": 400,
+      "test_anomalies": 200,
+      "threshold_used": 0.9173,
+      "fusion_weights": {
+        "gmm": 0.1,
+        "oov": 0.9
+      },
+      "precision": 0.905,
+      "recall": 1.0,
+      "f1": 0.9501,
+      "pr_auc": 1.0,
+      "normal_only_fpr": 0.0525,
+      "false_alerts_per_1000_normal": 52.5,
+      "confusion_matrix": {
+        "tn": 379,
+        "fp": 21,
+        "fn": 0,
+        "tp": 200
+      },
+      "per_fault_recall": {
+        "fault_A": 1.0,
+        "fault_B": 1.0,
+        "fault_C": 1.0
+      },
+      "detection_latency_events": {
+        "fault_A": 0,
+        "fault_B": 0,
+        "fault_C": 0
+      },
+      "drift_windows_evaluated": 24,
+      "false_drift_alarms_normal_baseline": 0,
+      "first_sustained_drift_window": 9,
+      "adaptation_accepted": 0,
+      "adaptation_rejected": 6,
+      "llm_calls_used": 0,
+      "seed": 42
+    },
+    {
+      "dataset_counts": {
+        "fit_normal": 1200,
+        "cal_normal": 300,
+        "protected_normal": 200,
+        "val_selection": 300,
+        "test_stream": 600
+      },
+      "test_total": 600,
+      "test_normal": 400,
+      "test_anomalies": 200,
+      "threshold_used": 0.884,
+      "fusion_weights": {
+        "gmm": 0.1,
+        "oov": 0.9
+      },
+      "precision": 0.8163,
+      "recall": 1.0,
+      "f1": 0.8989,
+      "pr_auc": 0.918,
+      "normal_only_fpr": 0.1125,
+      "false_alerts_per_1000_normal": 112.5,
+      "confusion_matrix": {
+        "tn": 355,
+        "fp": 45,
+        "fn": 0,
+        "tp": 200
+      },
+      "per_fault_recall": {
+        "fault_A": 1.0,
+        "fault_B": 1.0,
+        "fault_C": 1.0
+      },
+      "detection_latency_events": {
+        "fault_A": 0,
+        "fault_B": 0,
+        "fault_C": 0
+      },
+      "drift_windows_evaluated": 24,
+      "false_drift_alarms_normal_baseline": 3,
+      "first_sustained_drift_window": 4,
+      "adaptation_accepted": 0,
+      "adaptation_rejected": 11,
+      "llm_calls_used": 0,
+      "seed": 7
+    },
+    {
+      "dataset_counts": {
+        "fit_normal": 1200,
+        "cal_normal": 300,
+        "protected_normal": 200,
+        "val_selection": 300,
+        "test_stream": 600
+      },
+      "test_total": 600,
+      "test_normal": 400,
+      "test_anomalies": 200,
+      "threshold_used": 0.8608,
+      "fusion_weights": {
+        "gmm": 0.25,
+        "oov": 0.75
+      },
+      "precision": 0.885,
+      "recall": 1.0,
+      "f1": 0.939,
+      "pr_auc": 1.0,
+      "normal_only_fpr": 0.065,
+      "false_alerts_per_1000_normal": 65.0,
+      "confusion_matrix": {
+        "tn": 374,
+        "fp": 26,
+        "fn": 0,
+        "tp": 200
+      },
+      "per_fault_recall": {
+        "fault_A": 1.0,
+        "fault_B": 1.0,
+        "fault_C": 1.0
+      },
+      "detection_latency_events": {
+        "fault_A": 0,
+        "fault_B": 0,
+        "fault_C": 0
+      },
+      "drift_windows_evaluated": 24,
+      "false_drift_alarms_normal_baseline": 0,
+      "first_sustained_drift_window": 9,
+      "adaptation_accepted": 0,
+      "adaptation_rejected": 6,
+      "llm_calls_used": 0,
+      "seed": 13
+    }
+  ],
+  "aggregate": {
+    "precision": {
+      "mean": 0.8688,
+      "std": 0.038
+    },
+    "recall": {
+      "mean": 1.0,
+      "std": 0.0
+    },
+    "f1": {
+      "mean": 0.9293,
+      "std": 0.022
+    },
+    "pr_auc": {
+      "mean": 0.9727,
+      "std": 0.0387
+    },
+    "normal_only_fpr": {
+      "mean": 0.0767,
+      "std": 0.0258
+    },
+    "false_alerts_per_1000_normal": {
+      "mean": 76.6667,
+      "std": 25.8468
+    },
+    "fault_A_recall": {
+      "mean": 1.0,
+      "std": 0.0
+    },
+    "fault_B_recall": {
+      "mean": 1.0,
+      "std": 0.0
+    },
+    "fault_C_recall": {
+      "mean": 1.0,
+      "std": 0.0
+    }
+  }
+}

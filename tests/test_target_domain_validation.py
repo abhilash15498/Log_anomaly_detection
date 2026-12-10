@@ -15,7 +15,8 @@ from src.detection.target_domain_validation import (
     evaluate_target_domain_stream,
     train_and_calibrate_target_domain,
 )
-from src.llm.diagnose import get_reasoner
+from src.llm.diagnose import diagnose_anomaly, get_reasoner
+from src.schemas import DetectionResult
 
 
 def test_chronological_splits_are_strictly_ordered_and_disjoint():
@@ -36,7 +37,12 @@ def test_chronological_splits_are_strictly_ordered_and_disjoint():
 def test_drift_monitor_calibration_scale_and_burst_resistance(tmp_path: Path):
     splits = build_chronological_microservice_dataset(seed=42)
     model_dir = tmp_path / "microservice_model"
-    train_and_calibrate_target_domain(splits, model_dir=model_dir)
+    train_and_calibrate_target_domain(
+        splits,
+        model_dir=model_dir,
+        calibration_percentile=99.0,
+        fusion_weights={"gmm": 0.1, "oov": 0.9},
+    )
 
     pipeline = EndToEndMonitoringPipeline(
         model_dir=model_dir,
@@ -67,7 +73,12 @@ def test_drift_monitor_calibration_scale_and_burst_resistance(tmp_path: Path):
 def test_target_domain_sustained_stream_performance(tmp_path: Path):
     splits = build_chronological_microservice_dataset(seed=42)
     model_dir = tmp_path / "microservice_model"
-    train_and_calibrate_target_domain(splits, model_dir=model_dir)
+    train_and_calibrate_target_domain(
+        splits,
+        model_dir=model_dir,
+        calibration_percentile=99.0,
+        fusion_weights={"gmm": 0.1, "oov": 0.9},
+    )
     results = evaluate_target_domain_stream(splits, model_dir=model_dir, output_dir=tmp_path / "out")
 
     assert results["normal_only_fpr"] <= 0.10
@@ -84,4 +95,16 @@ def test_real_groq_api_or_explicit_skip():
         assert reasoner.is_connected is False
         pytest.skip("GROQ_API_KEY not configured; real Groq API validation skipped.")
     reasoner = get_reasoner()
-    assert reasoner.is_connected is True
+    if not reasoner.is_connected:
+        pytest.skip("groq package unavailable; real Groq API validation skipped.")
+    det = DetectionResult(
+        log_id="live_groq_check",
+        anomaly_score=0.96,
+        is_anomaly=True,
+        threshold_used=0.9173,
+        context_window=["2026-12-10T12:00:00Z [ERROR] [order-service]: java.lang.OutOfMemoryError: Java heap space"],
+    )
+    report = diagnose_anomaly(det, metrics={"cpu_percent": 85.0, "memory_percent": 92.0})
+    assert report.severity in {"low", "medium", "high", "critical"}
+    assert len(report.explanation.strip()) > 20
+    assert len(report.recommended_actions) >= 1
