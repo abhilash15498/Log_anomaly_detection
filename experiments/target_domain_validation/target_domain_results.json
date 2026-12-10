@@ -1,0 +1,40 @@
+{
+  "dataset_counts": {
+    "fit_normal": 1200,
+    "cal_normal": 300,
+    "protected_normal": 200,
+    "test_stream": 600
+  },
+  "test_total": 600,
+  "test_normal": 400,
+  "test_anomalies": 200,
+  "threshold_used": 0.9072,
+  "precision": 0.8933,
+  "recall": 0.67,
+  "f1": 0.7657,
+  "pr_auc": 0.9557,
+  "normal_only_fpr": 0.04,
+  "false_alerts_per_1000_normal": 40.0,
+  "confusion_matrix": {
+    "tn": 384,
+    "fp": 16,
+    "fn": 66,
+    "tp": 134
+  },
+  "per_fault_recall": {
+    "fault_A": 0.6,
+    "fault_B": 0.4,
+    "fault_C": 1.0
+  },
+  "detection_latency_events": {
+    "fault_A": 2,
+    "fault_B": 3,
+    "fault_C": 0
+  },
+  "drift_windows_evaluated": 24,
+  "false_drift_alarms_normal_baseline": 0,
+  "first_sustained_drift_window": 9,
+  "adaptation_accepted": 0,
+  "adaptation_rejected": 3,
+  "llm_calls_used": 0
+}

@@ -175,7 +175,15 @@ pip install -r requirements.txt
 ### 3. Environment Variables (Optional LLM Diagnosis)
 - `GROQ_API_KEY`: Optional API key for live Groq LLM root-cause diagnosis (`src/llm/client.py`). Never commit API keys to Git. If unset or unreachable, the monitoring pipeline retains all anomaly alerts and marks `diagnosis_status="diagnosis_unavailable"` without fabricating responses.
 
-### 4. End-to-End Integration Documentation
+### 4. End-to-End Integration & Target-Domain Documentation
 - [End-to-End Architecture](docs/END_TO_END_ARCHITECTURE.md)
 - [Live Demonstration Guide](docs/DEMO_GUIDE.md)
 - [Integration Test Results](docs/INTEGRATION_TEST_RESULTS.md)
+- [Target-Domain Calibration](docs/TARGET_DOMAIN_CALIBRATION.md)
+- [Target-Domain Results](docs/TARGET_DOMAIN_RESULTS.md)
+- [Drift Monitor Audit](docs/DRIFT_MONITOR_AUDIT.md)
+- [Live System Validation](docs/LIVE_SYSTEM_VALIDATION.md)
+
+### 5. Domain Separation: HDFS Benchmark vs Microservice Target Domain
+- **HDFS Benchmark (`src/models/`, `models/HDFS/`)**: Preserved for academic HDFS block-level evaluation (F1 `0.9791`, PR-AUC `0.9909` with Combination-OOV v2).
+- **Microservice Target Domain (`models/microservice/`)**: Calibrated on normal microservice traffic (`python -m src.detection.target_domain_validation`) for live infrastructure monitoring: Normal-only FPR `0.0400` (40.0 FP/1k), Precision `0.8933`, Recall `0.6700`, F1 `0.7657`, PR-AUC `0.9557`, `0` false drift alarms on normal baseline.

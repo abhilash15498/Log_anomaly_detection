@@ -14,6 +14,7 @@ from src.detection.adaptation import AdaptationBudget, AdaptationOutcome, SafeAd
 from src.detection.alert_budget import DEFAULT_BUDGETS, select_under_budget
 from src.detection.data_loader import load_preprocessed
 from src.detection.drift_monitor import DriftMonitor, WindowDriftReport
+from src.detection.hybrid_evaluation import _empirical_percentile
 from src.detection.infer import EventDetectionDetail, load_models, score_batch_gmm_oov
 from src.llm.diagnose import diagnose_anomaly, get_reasoner
 from src.preprocessing.parser import parse_log_line
@@ -163,13 +164,25 @@ class EndToEndMonitoringPipeline:
         self.vectorizer = LogVectorizer(use_sentence_transformers=False, vector_dim=input_dim)
 
         # Initialize DriftMonitor from calibrated reference distributions in config.json
-        refs = self.cfg.get("calibration_references", {})
-        g_ref = np.asarray(refs.get("gmm", [0.0, 1.0]), dtype=np.float64)
-        o_ref = np.asarray(refs.get("oov", [0.0, 0.0]), dtype=np.float64)
-        # Convert raw references to calibrated [0, 1] scale if needed
+        # on the exact same [0, 1] percentile scale used during live scoring.
+        refs = self.cfg.get("calibration_references") or self.cfg.get("calibration_scores") or {}
+        raw_g_ref = np.asarray(refs.get("gmm", [0.0, 1.0]), dtype=np.float64)
+        raw_o_ref = np.asarray(refs.get("oov", [0.0, 0.0]), dtype=np.float64)
+        if raw_g_ref.size < 2:
+            raw_g_ref = np.asarray([0.0, 1.0], dtype=np.float64)
+        if raw_o_ref.size < 2:
+            raw_o_ref = np.asarray([0.0, 0.0], dtype=np.float64)
+        g_cal_ref = _empirical_percentile(raw_g_ref, raw_g_ref)
+        o_cal_ref = _empirical_percentile(raw_o_ref, raw_o_ref)
+        tpl_ref = refs.get("unseen_template")
+        if tpl_ref is not None and len(tpl_ref) == len(o_cal_ref):
+            tpl_cal_ref = np.asarray(tpl_ref, dtype=np.float64)
+        else:
+            tpl_cal_ref = np.zeros(len(o_cal_ref), dtype=np.float64)
         self.drift_monitor = DriftMonitor(
-            np.linspace(0.0, 1.0, max(10, len(g_ref)))[: len(g_ref)],
-            np.zeros(max(10, len(o_ref))),
+            g_cal_ref,
+            o_cal_ref,
+            tpl_cal_ref,
             persistence_windows=3,
         )
 

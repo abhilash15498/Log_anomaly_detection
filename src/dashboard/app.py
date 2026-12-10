@@ -123,10 +123,23 @@ st.markdown("""
 </div>
 """, unsafe_allow_html=True)
 
+_ms_dir = PROJECT_ROOT / "models" / "microservice"
+_domain_options = (
+    ["Microservice Target-Domain (models/microservice)", "HDFS Benchmark (src/models)"]
+    if (_ms_dir / "config.json").is_file()
+    else ["HDFS Benchmark (src/models)"]
+)
+selected_domain = st.sidebar.selectbox("Active Detector Domain", _domain_options, index=0)
+selected_model_dir = _ms_dir if "Microservice" in selected_domain else None
+
 # Initialize persistent End-to-End Monitoring Pipeline in session state
-if "e2e_pipeline" not in st.session_state:
+if (
+    "e2e_pipeline" not in st.session_state
+    or st.session_state.get("active_domain") != selected_domain
+):
     try:
-        st.session_state.e2e_pipeline = EndToEndMonitoringPipeline()
+        st.session_state.e2e_pipeline = EndToEndMonitoringPipeline(model_dir=selected_model_dir)
+        st.session_state.active_domain = selected_domain
         st.session_state.pipeline_init_error = None
     except Exception as exc:
         st.session_state.e2e_pipeline = None
@@ -441,7 +454,7 @@ with tab_ops:
         col_d1, col_d2, col_d3, col_d4 = st.columns(4)
         dr = pipeline.last_drift_report
         col_d1.metric("Sustained Drift", "YES" if (dr and dr.sustained_drift) else "NO")
-        col_d2.metric("Wasserstein Dist", f"{dr.wasserstein_distance:.4f}" if dr else "N/A")
+        col_d2.metric("Wasserstein Dist", f"{max(dr.gmm_wasserstein, dr.oov_wasserstein):.4f}" if dr else "N/A")
         if pipeline.adaptation_controller is not None:
             col_d3.metric("Verified Buffer", f"{pipeline.adaptation_controller.verified_buffer_size} / {pipeline.adaptation_controller.min_verified_samples}")
             col_d4.metric("Adaptation Budget", f"{pipeline.adaptation_controller.accepted_updates_count} / {pipeline.adaptation_controller.budget.max_updates}")
