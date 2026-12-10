@@ -30,6 +30,12 @@ from src.detection.infer import (
     load_models,
     score_batch_gmm_oov,
 )
+from src.detection.monitoring_pipeline import (
+    EndToEndMonitoringPipeline,
+    IncrementalLogTailer,
+    load_adaptation_history,
+    load_persisted_incidents,
+)
 from src.ingestion.fault_injector import generate_log_event
 from src.llm.diagnose import diagnose_anomaly
 from src.preprocessing.parser import parse_log_line
@@ -117,11 +123,61 @@ st.markdown("""
 </div>
 """, unsafe_allow_html=True)
 
+# Initialize persistent End-to-End Monitoring Pipeline in session state
+if "e2e_pipeline" not in st.session_state:
+    try:
+        st.session_state.e2e_pipeline = EndToEndMonitoringPipeline()
+        st.session_state.pipeline_init_error = None
+    except Exception as exc:
+        st.session_state.e2e_pipeline = None
+        st.session_state.pipeline_init_error = str(exc)
+
+pipeline = st.session_state.e2e_pipeline
+persisted_incidents = load_persisted_incidents()
+adaptation_history = load_adaptation_history()
+
+# Section 1: Infrastructure Overview (KPIs)
+st.markdown("### 1. Infrastructure Overview")
+kpi_cols = st.columns(5)
+if pipeline is not None:
+    anomaly_rate = (
+        (pipeline.anomalies_detected / pipeline.total_events * 100.0)
+        if pipeline.total_events > 0
+        else 0.0
+    )
+    prot_fpr = pipeline.current_protected_fpr()
+    prot_fpr_str = f"{prot_fpr * 100:.2f}%" if prot_fpr is not None else "N/A"
+    drift_status = (
+        "DRIFT DETECTED"
+        if (pipeline.last_drift_report and pipeline.last_drift_report.sustained_drift)
+        else ("MONITORING" if pipeline.last_drift_report else "IDLE")
+    )
+    accepted_cnt = pipeline.adaptation_controller.accepted_updates_count if pipeline.adaptation_controller else 0
+    rejected_cnt = sum(1 for r in adaptation_history if r.get("accepted") is False and r.get("status") != "rollback")
+    llm_used = pipeline.llm_calls_used
+else:
+    anomaly_rate = 0.0
+    prot_fpr_str = "N/A"
+    drift_status = "UNAVAILABLE"
+    accepted_cnt = 0
+    rejected_cnt = 0
+    llm_used = 0
+
+kpi_cols[0].metric("Total Log Events", f"{pipeline.total_events if pipeline else 0:,}", delta=f"Normal: {pipeline.normal_events if pipeline else 0:,}", delta_color="off")
+kpi_cols[1].metric("Anomalies Detected", f"{pipeline.anomalies_detected if pipeline else 0:,}", delta=f"Rate: {anomaly_rate:.2f}%", delta_color="off")
+kpi_cols[2].metric("Active Incidents", f"{len(persisted_incidents):,}", delta=f"Protected FPR: {prot_fpr_str}", delta_color="off")
+kpi_cols[3].metric("Drift Status", drift_status, delta=f"Adapt: {accepted_cnt} acc / {rejected_cnt} rej", delta_color="off")
+kpi_cols[4].metric("LLM Diagnosis Calls", f"{llm_used:,}", delta="Budget-enforced", delta_color="off")
+
+if st.session_state.get("pipeline_init_error"):
+    st.warning(f"Monitoring pipeline initialization warning: {st.session_state.pipeline_init_error}")
+
 # Main Navigation Tabs
-tab_observer, tab_audit, tab_multi = st.tabs([
-    "⚡ Autonomous Real-Time Log Observer",
-    "📋 Active Incident Queue & Audit (Benchmark Dataset)",
-    "📊 Multi-Dataset Benchmark & Model Comparison",
+tab_observer, tab_ops, tab_audit, tab_multi = st.tabs([
+    "⚡ Live Log Monitor & Anomaly Detection",
+    "🛡️ Drift, Adaptation & Incident Queue",
+    "📋 Benchmark Incident Audit",
+    "📊 Model Performance & Benchmark",
 ])
 
 # -------------------------------------------------------------------
@@ -224,23 +280,22 @@ with tab_observer:
         unseen_ph = st.empty()
         alert_ph = st.empty()
 
-        # Load GMM + OOV Detection Models
-        try:
-            gmm, oov, cfg = load_models()
-        except (FileNotFoundError, ValueError) as exc:
-            st.error(f"Could not load GMM + OOV models: {exc}")
+        # Load GMM + OOV Detection Models & Incremental Tailer
+        if pipeline is None:
+            st.error(f"Monitoring pipeline unavailable: {st.session_state.get('pipeline_init_error', 'Unknown error')}")
             st.stop()
 
-        input_dim = gmm.input_dim_ or 384
-        vectorizer = LogVectorizer(use_sentence_transformers=False, vector_dim=input_dim)
-
-        if "Tail Monitored" in stream_mode and active_file_path.exists():
-            with open(active_file_path, "r", encoding="utf-8", errors="ignore") as f:
-                initial_lines = [l.strip() for l in f.readlines() if l.strip()]
-            seen_count = len(initial_lines)
-            recent_logs = initial_lines[-5:] if initial_lines else ["2026-11-17 12:00:00 [INFO] [system-init]: Baseline operational."]
+        tailer = None
+        if "Tail Monitored" in stream_mode:
+            tailer = IncrementalLogTailer(active_file_path)
+            if active_file_path.exists():
+                with open(active_file_path, "r", encoding="utf-8", errors="ignore") as f:
+                    initial_lines = [l.strip() for l in f.readlines() if l.strip()]
+                tailer.seek_to_end()
+                recent_logs = initial_lines[-5:] if initial_lines else ["2026-11-17 12:00:00 [INFO] [system-init]: Baseline operational."]
+            else:
+                recent_logs = []
         else:
-            seen_count = 0
             recent_logs = []
 
         anomaly_detected = False
@@ -271,69 +326,53 @@ with tab_observer:
                     f.write(f"{curr_line}\n")
                 new_events.append(curr_line)
             else:
-                if active_file_path.exists():
-                    with open(active_file_path, "r", encoding="utf-8", errors="ignore") as f:
-                        current_file_lines = [l.strip() for l in f.readlines() if l.strip()]
-                    if len(current_file_lines) > seen_count:
-                        new_events = current_file_lines[seen_count:]
-                        seen_count = len(current_file_lines)
+                if tailer is not None:
+                    new_events = tailer.read_new_lines()
 
-            for curr_line in new_events:
-                recent_logs.append(curr_line)
-
-                parsed = parse_log_line(curr_line)
-                emb = vectorizer.encode_text(parsed["template"])
-                detail = score_batch_gmm_oov(
-                    np.array([emb]),
-                    [curr_line],
-                    gmm=gmm,
-                    oov=oov,
-                    cfg=cfg,
-                    model_name="hybrid",
-                )[0]
-
-                live_gmm_ph.metric(
-                    "GMM Score",
-                    f"{detail.gmm_calibrated_score:.3f}",
-                    delta=f"raw {detail.gmm_raw_score:.1f} / thr {detail.gmm_threshold:.1f}",
-                    delta_color="off",
+            if new_events:
+                metrics_batch = (
+                    [{"cpu_percent": cpu_now, "memory_percent": ram_now} for _ in new_events]
+                    if sample_metrics
+                    else None
                 )
-                live_oov_ph.metric(
-                    "OOV Score",
-                    f"{detail.oov_calibrated_score:.3f}",
-                    delta=f"raw {detail.oov_raw_score:.2f} / thr {detail.oov_threshold:.2f}",
-                    delta_color="off",
-                )
-                live_hybrid_ph.metric(
-                    "GMM + OOV",
-                    f"{detail.hybrid_score:.3f}",
-                    delta=f"thr {detail.hybrid_threshold:.3f}",
-                    delta_color="off",
-                )
+                records = pipeline.process_events(new_events, metrics_list=metrics_batch)
+                created_incidents = [r for r in records if r.is_anomaly]
 
-                if detail.unseen_template or detail.unseen_token_ratio > 0.0:
-                    unseen_patterns.append({
-                        "template": detail.template,
-                        "unseen_token_ratio": detail.unseen_token_ratio,
-                        "unseen_template": detail.unseen_template,
-                    })
-
-                is_anom = (
-                    detail.result.is_anomaly
-                    or detail.unseen_template
-                    or any(
-                        k in curr_line.lower()
-                        for k in ["outofmemory", "hikaripool", "nullpointer", "panic", "deadlock", "timeout", "critical"]
+                for curr_line, rec in zip(new_events, records):
+                    recent_logs.append(curr_line)
+                    live_gmm_ph.metric(
+                        "GMM Score",
+                        f"{rec.gmm_score:.3f}",
+                        delta=f"disagree {rec.disagreement_score:.3f}",
+                        delta_color="off",
                     )
-                )
+                    live_oov_ph.metric(
+                        "OOV Score",
+                        f"{rec.oov_score:.3f}",
+                        delta=f"unseen_tok {rec.unseen_token_ratio:.2f}",
+                        delta_color="off",
+                    )
+                    live_hybrid_ph.metric(
+                        "GMM + OOV",
+                        f"{rec.combined_score:.3f}",
+                        delta=f"thr {rec.threshold:.3f} | {'ANOMALY' if rec.is_anomaly else 'NORMAL'}",
+                        delta_color="off",
+                    )
 
-                if is_anom and not anomaly_detected:
+                    if rec.unseen_template or rec.unseen_token_ratio > 0.0:
+                        unseen_patterns.append({
+                            "template": rec.template,
+                            "unseen_token_ratio": rec.unseen_token_ratio,
+                            "unseen_template": rec.unseen_template,
+                        })
+
+                if created_incidents and not anomaly_detected:
                     anomaly_detected = True
+                    first_inc = created_incidents[0]
                     target_incident = {
-                        "line": curr_line,
+                        "incident": first_inc,
+                        "line": first_inc.raw_text,
                         "context": recent_logs[-5:] if len(recent_logs) >= 5 else recent_logs,
-                        "detail": detail,
-                        "metrics": {"cpu_percent": cpu_now, "memory_percent": ram_now} if sample_metrics else None,
                     }
 
             rendered = []
@@ -358,43 +397,122 @@ with tab_observer:
             time.sleep(sleep_interval)
 
         if anomaly_detected and target_incident:
-            det_detail = target_incident["detail"]
+            inc = target_incident["incident"]
             with alert_ph.container():
                 st.markdown("---")
-                st.error("🚨 **REAL-TIME ANOMALY INTERCEPTED BY GMM + OOV DETECTOR**")
-
-                det_res = DetectionResult(
-                    log_id=f"live_{int(time.time())}",
-                    anomaly_score=round(det_detail.hybrid_score, 4),
-                    is_anomaly=True,
-                    threshold_used=round(det_detail.hybrid_threshold, 4),
-                    context_window=target_incident["context"],
-                )
-
-                with st.spinner("AI Engine generating real-time diagnosis & remediation playbook..."):
-                    report = diagnose_anomaly(det_res, metrics=target_incident["metrics"])
+                st.error("🚨 **REAL-TIME ANOMALY INTERCEPTED & PERSISTED BY GMM + OOV PIPELINE**")
 
                 col_res1, col_res2 = st.columns([1, 2])
                 with col_res1:
                     st.markdown("**Intercepted Log Event:**")
-                    st.code(target_incident["line"], language="text")
-                    badge_class = f"badge-{report.severity}"
-                    st.markdown(f"**Assessed Severity:** <span class='{badge_class}'>{report.severity.upper()}</span>", unsafe_allow_html=True)
+                    st.code(inc.raw_text, language="text")
+                    badge_class = f"badge-{inc.severity}"
+                    st.markdown(f"**Assessed Severity:** <span class='{badge_class}'>{inc.severity.upper()}</span>", unsafe_allow_html=True)
                     st.caption(
-                        f"GMM: {det_detail.gmm_calibrated_score:.3f} | "
-                        f"OOV: {det_detail.oov_calibrated_score:.3f} | "
-                        f"Combined: {det_detail.hybrid_score:.3f} (thr {det_detail.hybrid_threshold:.3f})"
+                        f"GMM: {inc.gmm_score:.3f} | "
+                        f"OOV: {inc.oov_score:.3f} | "
+                        f"Combined: {inc.combined_score:.3f} (thr {inc.threshold:.3f}) | "
+                        f"Diagnosis Status: `{inc.diagnosis_status}`"
                     )
 
                 with col_res2:
                     st.markdown("#### 🤖 Autonomous Root-Cause Analysis")
-                    st.info(report.explanation)
+                    if inc.diagnosis_status == "diagnosed_llm":
+                        st.info(inc.explanation)
+                    elif inc.diagnosis_status == "diagnosis_unavailable":
+                        st.warning(f"LLM diagnosis unavailable (service offline / no API key). Anomaly alert preserved: {inc.explanation}")
+                    else:
+                        st.warning(f"LLM diagnosis deferred by alert budget: {inc.explanation}")
 
-                    st.markdown("#### 🛠️ Automated Remediation Commands")
-                    for act in report.recommended_actions:
+                    st.markdown("#### 🛠️ Recommended Actions")
+                    for act in inc.recommended_actions:
                         st.code(act, language="bash")
         else:
             st.success("Monitoring session completed. All observed logs conform to normal operational baseline.")
+
+# -------------------------------------------------------------------
+# TAB 2: DRIFT, ADAPTATION & PERSISTED INCIDENT OPERATIONS
+# -------------------------------------------------------------------
+with tab_ops:
+    st.markdown("### 4. Drift and Adaptation")
+    if pipeline is None:
+        st.error("Monitoring pipeline is not initialized.")
+    else:
+        col_d1, col_d2, col_d3, col_d4 = st.columns(4)
+        dr = pipeline.last_drift_report
+        col_d1.metric("Sustained Drift", "YES" if (dr and dr.sustained_drift) else "NO")
+        col_d2.metric("Wasserstein Dist", f"{dr.wasserstein_distance:.4f}" if dr else "N/A")
+        if pipeline.adaptation_controller is not None:
+            col_d3.metric("Verified Buffer", f"{pipeline.adaptation_controller.verified_buffer_size} / {pipeline.adaptation_controller.min_verified_samples}")
+            col_d4.metric("Adaptation Budget", f"{pipeline.adaptation_controller.accepted_updates_count} / {pipeline.adaptation_controller.budget.max_updates}")
+        else:
+            col_d3.metric("Verified Buffer", "N/A")
+            col_d4.metric("Adaptation Budget", "N/A")
+
+        col_ad1, col_ad2 = st.columns(2)
+        with col_ad1:
+            if st.button("🔄 Trigger Guarded Adaptation", use_container_width=True):
+                outcome = pipeline.trigger_guarded_adaptation()
+                if outcome is None:
+                    st.info("Insufficient verified-normal samples or adaptation budget exhausted.")
+                elif outcome.accepted:
+                    st.success(f"Adaptation accepted: {outcome.reason}")
+                else:
+                    st.warning(f"Adaptation rejected (model preserved): {outcome.reason}")
+                st.rerun()
+        with col_ad2:
+            if st.button("⏪ Rollback Last Adaptation", use_container_width=True):
+                if pipeline.rollback_adaptation():
+                    st.success("Rolled back to previous valid model and thresholds.")
+                else:
+                    st.info("No rollback snapshot available.")
+                st.rerun()
+
+        if adaptation_history:
+            st.markdown("**Adaptation Audit Log (Accepted / Rejected / Rollbacks):**")
+            st.dataframe(pd.DataFrame(adaptation_history[-20:]), use_container_width=True, hide_index=True)
+
+    st.markdown("---")
+    st.markdown("### 5. Incident Queue & 6. Root Cause Analysis")
+    live_incidents = load_persisted_incidents()
+    if not live_incidents:
+        st.info("No persisted live incidents recorded yet. Run the Live Log Monitor with fault injection to generate incidents.")
+    else:
+        inc_rows = [
+            {
+                "ID": i.log_id,
+                "Timestamp": i.timestamp,
+                "Source": i.source,
+                "Severity": i.severity.upper(),
+                "GMM": round(i.gmm_score, 3),
+                "OOV": round(i.oov_score, 3),
+                "Hybrid": round(i.combined_score, 3),
+                "Diagnosis Status": i.diagnosis_status,
+                "Verdict": i.admin_verdict or "pending",
+            }
+            for i in reversed(live_incidents[-50:])
+        ]
+        st.dataframe(pd.DataFrame(inc_rows), use_container_width=True, hide_index=True)
+
+        selected_id = st.selectbox("Inspect Persisted Incident:", [i.log_id for i in reversed(live_incidents[-50:])])
+        active_inc = next(i for i in live_incidents if i.log_id == selected_id)
+        st.code(active_inc.raw_text, language="text")
+        st.markdown(f"**Root Cause (`{active_inc.diagnosis_status}`):** {active_inc.explanation}")
+        for act in active_inc.recommended_actions:
+            st.code(act, language="bash")
+
+        st.markdown("### 7. Administrator Feedback")
+        fb1, fb2 = st.columns(2)
+        with fb1:
+            if st.button("✅ Confirm Persisted Incident", key="pers_conf", use_container_width=True) and pipeline is not None:
+                pipeline.submit_admin_feedback(active_inc, "confirmed")
+                st.success("Confirmed anomaly recorded (not added to normal adaptation buffer).")
+                st.rerun()
+        with fb2:
+            if st.button("❌ Dismiss as Normal (Verified-Normal Buffer)", key="pers_dism", use_container_width=True) and pipeline is not None:
+                pipeline.submit_admin_feedback(active_inc, "dismissed")
+                st.warning("Dismissed as false alarm and added to verified-normal adaptation buffer.")
+                st.rerun()
 
 # -------------------------------------------------------------------
 # TAB 2: ACTIVE INCIDENT QUEUE & AUDIT (BENCHMARK DATASET)

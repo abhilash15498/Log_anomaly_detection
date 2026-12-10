@@ -162,4 +162,20 @@ pip install -r requirements.txt
 - **Data Ingestion & Preprocessing**: `python -m src.preprocessing.pipeline`
 - **Model Training (GMM + OOV)**: `python -m src.detection.train`
 - **Leakage-Safe Evaluation**: `python -m src.detection.evaluate`
-- **Dashboard**: `streamlit run src/dashboard/app.py`
+- **End-to-End Monitoring Dashboard**:
+  ```bash
+  streamlit run src/dashboard/app.py
+  ```
+  Default URL: `http://localhost:8501`
+- **Automated Test Suite**:
+  ```bash
+  pytest -v
+  ```
+
+### 3. Environment Variables (Optional LLM Diagnosis)
+- `GROQ_API_KEY`: Optional API key for live Groq LLM root-cause diagnosis (`src/llm/client.py`). Never commit API keys to Git. If unset or unreachable, the monitoring pipeline retains all anomaly alerts and marks `diagnosis_status="diagnosis_unavailable"` without fabricating responses.
+
+### 4. End-to-End Integration Documentation
+- [End-to-End Architecture](docs/END_TO_END_ARCHITECTURE.md)
+- [Live Demonstration Guide](docs/DEMO_GUIDE.md)
+- [Integration Test Results](docs/INTEGRATION_TEST_RESULTS.md)

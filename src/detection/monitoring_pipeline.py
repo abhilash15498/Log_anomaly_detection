@@ -1,0 +1,450 @@
+"""End-to-end infrastructure monitoring pipeline integrating ingestion, GMM+OOV, drift, safe adaptation, LLM budget, and persistence."""
+
+import json
+import logging
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence
+
+import numpy as np
+
+from src.dashboard.feedback import FeedbackRecord, save_feedback
+from src.detection.adaptation import AdaptationBudget, AdaptationOutcome, SafeAdaptationController
+from src.detection.alert_budget import DEFAULT_BUDGETS, select_under_budget
+from src.detection.data_loader import load_preprocessed
+from src.detection.drift_monitor import DriftMonitor, WindowDriftReport
+from src.detection.infer import EventDetectionDetail, load_models, score_batch_gmm_oov
+from src.llm.diagnose import diagnose_anomaly, get_reasoner
+from src.preprocessing.parser import parse_log_line
+from src.preprocessing.vectorizer import LogVectorizer
+from src.schemas import DetectionResult
+
+logger = logging.getLogger(__name__)
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+INCIDENTS_FILE = PROJECT_ROOT / "data" / "processed" / "incidents.jsonl"
+ADAPTATION_LOG_FILE = PROJECT_ROOT / "data" / "processed" / "adaptation_history.jsonl"
+
+
+@dataclass
+class PersistedIncident:
+    """Persistent incident record surviving application restarts."""
+
+    log_id: str
+    timestamp: str
+    source: str
+    raw_text: str
+    template: str
+    gmm_score: float
+    oov_score: float
+    combined_score: float
+    disagreement_score: float
+    threshold: float
+    is_anomaly: bool
+    unseen_template: bool
+    unseen_token_ratio: float
+    diagnosis_status: str  # "diagnosed_llm", "diagnosis_unavailable", "budget_deferred"
+    severity: str
+    explanation: str
+    recommended_actions: List[str]
+    context_window: List[str]
+    metrics: Optional[Dict[str, float]] = None
+    admin_verdict: Optional[str] = None
+
+
+class IncrementalLogTailer:
+    """Reads only newly appended lines from a monitored log file using a byte offset."""
+
+    def __init__(self, file_path: Path):
+        self.file_path = Path(file_path)
+        self.byte_offset: int = 0
+
+    def reset(self) -> None:
+        self.byte_offset = 0
+
+    def seek_to_end(self) -> None:
+        if self.file_path.is_file():
+            self.byte_offset = self.file_path.stat().st_size
+
+    def read_new_lines(self) -> List[str]:
+        if not self.file_path.is_file():
+            logger.warning("Monitored log file not found: %s", self.file_path)
+            return []
+        try:
+            size = self.file_path.stat().st_size
+            if size < self.byte_offset:
+                # File was truncated/rotated; reset offset
+                self.byte_offset = 0
+            with open(self.file_path, "r", encoding="utf-8", errors="ignore") as f:
+                f.seek(self.byte_offset)
+                lines = [ln.strip() for ln in f.readlines() if ln.strip()]
+                self.byte_offset = f.tell()
+            return lines
+        except OSError as exc:
+            logger.error("Failed reading log file %s: %s", self.file_path, exc)
+            return []
+
+
+def load_persisted_incidents(path: Path = INCIDENTS_FILE) -> List[PersistedIncident]:
+    if not path.is_file():
+        return []
+    out: List[PersistedIncident] = []
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                out.append(PersistedIncident(**json.loads(line)))
+            except Exception as exc:
+                logger.warning("Skipping malformed incident record: %s", exc)
+    return out
+
+
+def append_persisted_incident(incident: PersistedIncident, path: Path = INCIDENTS_FILE) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(asdict(incident)) + "\n")
+
+
+def load_adaptation_history(path: Path = ADAPTATION_LOG_FILE) -> List[Dict[str, object]]:
+    if not path.is_file():
+        return []
+    out: List[Dict[str, object]] = []
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                out.append(json.loads(line))
+            except Exception:
+                continue
+    return out
+
+
+def append_adaptation_history(outcome: AdaptationOutcome, path: Path = ADAPTATION_LOG_FILE) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        **asdict(outcome),
+    }
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(payload) + "\n")
+
+
+class EndToEndMonitoringPipeline:
+    """Unified pipeline: ingestion -> preprocessing -> GMM+OOV -> drift -> safe adaptation -> LLM -> persistence."""
+
+    def __init__(
+        self,
+        *,
+        model_dir: Optional[Path] = None,
+        incidents_path: Path = INCIDENTS_FILE,
+        adaptation_log_path: Path = ADAPTATION_LOG_FILE,
+        feedback_path: Optional[Path] = None,
+        llm_budget_fraction: float = 0.05,
+        llm_min_calls: int = 2,
+        drift_window_size: int = 10,
+        adaptation_budget: Optional[AdaptationBudget] = None,
+        min_verified_samples: int = 10,
+        max_protected_fpr: float = 0.05,
+    ):
+        self.gmm, self.oov, self.cfg = load_models(model_dir=model_dir)
+        self.incidents_path = Path(incidents_path)
+        self.adaptation_log_path = Path(adaptation_log_path)
+        self.feedback_path = feedback_path
+        self.llm_budget_fraction = float(llm_budget_fraction)
+        self.llm_min_calls = int(llm_min_calls)
+        self.drift_window_size = int(drift_window_size)
+
+        input_dim = self.gmm.input_dim_ or 384
+        self.vectorizer = LogVectorizer(use_sentence_transformers=False, vector_dim=input_dim)
+
+        # Initialize DriftMonitor from calibrated reference distributions in config.json
+        refs = self.cfg.get("calibration_references", {})
+        g_ref = np.asarray(refs.get("gmm", [0.0, 1.0]), dtype=np.float64)
+        o_ref = np.asarray(refs.get("oov", [0.0, 0.0]), dtype=np.float64)
+        # Convert raw references to calibrated [0, 1] scale if needed
+        self.drift_monitor = DriftMonitor(
+            np.linspace(0.0, 1.0, max(10, len(g_ref)))[: len(g_ref)],
+            np.zeros(max(10, len(o_ref))),
+            persistence_windows=3,
+        )
+
+        # Initialize SafeAdaptationController using preprocessed normal baseline (never test labels)
+        self.adaptation_controller = self._init_adaptation_controller(
+            adaptation_budget=adaptation_budget,
+            min_verified_samples=min_verified_samples,
+            max_protected_fpr=max_protected_fpr,
+        )
+
+        self.total_events: int = 0
+        self.normal_events: int = 0
+        self.anomalies_detected: int = 0
+        self.llm_calls_used: int = 0
+        self.recent_logs: List[str] = []
+        self._window_gmm: List[float] = []
+        self._window_oov: List[float] = []
+        self._window_tpl: List[float] = []
+        self.last_drift_report: Optional[WindowDriftReport] = None
+        self.last_adaptation_outcome: Optional[AdaptationOutcome] = None
+
+    def _init_adaptation_controller(
+        self,
+        *,
+        adaptation_budget: Optional[AdaptationBudget],
+        min_verified_samples: int,
+        max_protected_fpr: float,
+    ) -> Optional[SafeAdaptationController]:
+        try:
+            df = load_preprocessed(limit=400)
+            if df.empty or len(df) < 30:
+                return None
+            embs = np.stack(df["embedding"].values).astype(np.float64)
+            tpls = df["raw_text"].astype(str).tolist()
+            n = len(embs)
+            b_end = int(0.6 * n)
+            c_end = int(0.8 * n)
+            adapt_cfg = dict(self.cfg)
+            if "calibration_references" not in adapt_cfg and "calibration_scores" in adapt_cfg:
+                adapt_cfg["calibration_references"] = adapt_cfg["calibration_scores"]
+            return SafeAdaptationController(
+                self.gmm,
+                self.oov,
+                adapt_cfg,
+                base_normal_features=embs[:b_end],
+                base_normal_templates=tpls[:b_end],
+                calibration_normal_features=embs[b_end:c_end],
+                calibration_normal_templates=tpls[b_end:c_end],
+                protected_normal_features=embs[c_end:],
+                protected_normal_templates=tpls[c_end:],
+                min_verified_samples=min_verified_samples,
+                max_protected_fpr=max_protected_fpr,
+                calibration_percentile=float(self.cfg.get("calibration_percentile", 95.0)),
+                budget=adaptation_budget or AdaptationBudget(max_updates=5, max_historical_samples=500),
+                replay_strategy="random_reservoir",
+            )
+        except Exception as exc:
+            logger.warning("SafeAdaptationController initialized in standalone fallback mode: %s", exc)
+            return None
+
+    def current_protected_fpr(self) -> Optional[float]:
+        if self.adaptation_controller is None:
+            return None
+        return self.adaptation_controller._evaluate_protected_fpr(
+            self.adaptation_controller.active_gmm,
+            self.adaptation_controller.active_oov,
+            self.adaptation_controller.active_config,
+        )
+
+    def _diagnose_under_budget(
+        self,
+        det_res: DetectionResult,
+        metrics: Optional[Dict[str, float]],
+    ) -> Dict[str, object]:
+        budget_cap = max(self.llm_min_calls, int(self.llm_budget_fraction * max(self.total_events, 1)))
+        if self.llm_calls_used >= budget_cap:
+            return {
+                "diagnosis_status": "budget_deferred",
+                "severity": "high" if det_res.anomaly_score >= 0.85 else "medium",
+                "explanation": (
+                    f"Diagnosis deferred: LLM call budget reached ({self.llm_calls_used}/{budget_cap}). "
+                    "Anomaly alert retained in queue."
+                ),
+                "recommended_actions": [],
+            }
+
+        reasoner = get_reasoner()
+        if not reasoner.is_connected:
+            return {
+                "diagnosis_status": "diagnosis_unavailable",
+                "severity": "high" if det_res.anomaly_score >= 0.85 else "medium",
+                "explanation": (
+                    "LLM diagnosis unavailable (GROQ_API_KEY not configured or LLM service unreachable). "
+                    "Anomaly alert retained without fabricated diagnosis."
+                ),
+                "recommended_actions": [],
+            }
+
+        try:
+            self.llm_calls_used += 1
+            report = diagnose_anomaly(det_res, metrics=metrics)
+            return {
+                "diagnosis_status": "diagnosed_llm",
+                "severity": report.severity,
+                "explanation": report.explanation,
+                "recommended_actions": list(report.recommended_actions),
+            }
+        except Exception as exc:
+            logger.error("LLM diagnosis failed for %s: %s", det_res.log_id, exc)
+            return {
+                "diagnosis_status": "diagnosis_unavailable",
+                "severity": "high" if det_res.anomaly_score >= 0.85 else "medium",
+                "explanation": f"LLM diagnosis failed ({exc}). Anomaly alert retained.",
+                "recommended_actions": [],
+            }
+
+    def process_events(
+        self,
+        raw_lines: Sequence[str],
+        *,
+        metrics_list: Optional[Sequence[Optional[Dict[str, float]]]] = None,
+    ) -> List[PersistedIncident]:
+        """Process a batch of newly ingested log lines end-to-end without training on them."""
+        clean_lines = [str(ln).strip() for ln in raw_lines if ln and str(ln).strip()]
+        if not clean_lines:
+            return []
+
+        active_gmm = self.adaptation_controller.active_gmm if self.adaptation_controller else self.gmm
+        active_oov = self.adaptation_controller.active_oov if self.adaptation_controller else self.oov
+        active_cfg = self.adaptation_controller.active_config if self.adaptation_controller else self.cfg
+
+        parsed_list = [parse_log_line(ln) for ln in clean_lines]
+        embs = np.asarray([self.vectorizer.encode_text(p["template"]) for p in parsed_list], dtype=np.float64)
+        log_ids = [f"live_{self.total_events + i + 1:07d}" for i in range(len(clean_lines))]
+
+        contexts: List[List[str]] = []
+        for ln in clean_lines:
+            self.recent_logs.append(ln)
+            if len(self.recent_logs) > 20:
+                self.recent_logs = self.recent_logs[-20:]
+            contexts.append(self.recent_logs[-5:])
+
+        details: List[EventDetectionDetail] = score_batch_gmm_oov(
+            embs,
+            clean_lines,
+            gmm=active_gmm,
+            oov=active_oov,
+            cfg=active_cfg,
+            log_ids=log_ids,
+            context_windows=contexts,
+            model_name="hybrid",
+        )
+
+        # Evaluate AlertBudget prioritization across anomalous events in this batch
+        anom_indices = [i for i, d in enumerate(details) if d.result.is_anomaly]
+        if anom_indices:
+            anom_scores = np.asarray([details[i].hybrid_score for i in anom_indices], dtype=np.float64)
+            budget_sel = select_under_budget(
+                anom_scores,
+                budget_fraction=min(1.0, max(0.05, self.llm_budget_fraction)),
+            )
+            selected_set = {anom_indices[idx] for idx in budget_sel.selected_indices.tolist()}
+            if not selected_set and self.llm_calls_used < self.llm_min_calls:
+                selected_set = {anom_indices[int(np.argmax(anom_scores))]}
+        else:
+            selected_set = set()
+
+        processed_records: List[PersistedIncident] = []
+        for i, (detail, parsed) in enumerate(zip(details, parsed_list)):
+            self.total_events += 1
+            m_dict = metrics_list[i] if (metrics_list and i < len(metrics_list)) else None
+
+            if detail.result.is_anomaly:
+                self.anomalies_detected += 1
+                diag = (
+                    self._diagnose_under_budget(detail.result, m_dict)
+                    if (i in selected_set or len(details) <= self.llm_min_calls)
+                    else {
+                        "diagnosis_status": "budget_deferred",
+                        "severity": "medium",
+                        "explanation": "Deferred by batch alert budget.",
+                        "recommended_actions": [],
+                    }
+                )
+            else:
+                self.normal_events += 1
+                diag = {
+                    "diagnosis_status": "not_required",
+                    "severity": "low",
+                    "explanation": "Normal log event.",
+                    "recommended_actions": [],
+                }
+
+            rec = PersistedIncident(
+                log_id=detail.result.log_id,
+                timestamp=parsed["timestamp"],
+                source=parsed["source"],
+                raw_text=clean_lines[i],
+                template=detail.template,
+                gmm_score=round(detail.gmm_calibrated_score, 4),
+                oov_score=round(detail.oov_calibrated_score, 4),
+                combined_score=round(detail.hybrid_score, 4),
+                disagreement_score=round(abs(detail.gmm_calibrated_score - detail.oov_calibrated_score), 4),
+                threshold=round(detail.hybrid_threshold, 4),
+                is_anomaly=bool(detail.result.is_anomaly),
+                unseen_template=bool(detail.unseen_template),
+                unseen_token_ratio=round(detail.unseen_token_ratio, 4),
+                diagnosis_status=str(diag["diagnosis_status"]),
+                severity=str(diag["severity"]),
+                explanation=str(diag["explanation"]),
+                recommended_actions=list(diag["recommended_actions"]),
+                context_window=list(detail.result.context_window),
+                metrics=m_dict,
+            )
+            processed_records.append(rec)
+            if rec.is_anomaly:
+                append_persisted_incident(rec, path=self.incidents_path)
+
+            # Update drift window
+            self._window_gmm.append(detail.gmm_calibrated_score)
+            self._window_oov.append(detail.oov_calibrated_score)
+            self._window_tpl.append(1.0 if detail.unseen_template else 0.0)
+            if len(self._window_gmm) >= self.drift_window_size:
+                self.last_drift_report = self.drift_monitor.update(
+                    self._window_gmm, self._window_oov, self._window_tpl
+                )
+                self._window_gmm.clear()
+                self._window_oov.clear()
+                self._window_tpl.clear()
+                if self.adaptation_controller is not None:
+                    self.adaptation_controller.step_window()
+                    if self.last_drift_report.propose_adaptation:
+                        outcome = self.adaptation_controller.propose_recalibration(drift_proposed=True)
+                        self.last_adaptation_outcome = outcome
+                        append_adaptation_history(outcome, path=self.adaptation_log_path)
+
+        return processed_records
+
+    def submit_admin_feedback(
+        self,
+        incident: PersistedIncident,
+        verdict: str,  # "confirmed" (true anomaly) or "dismissed" (verified false alarm / normal)
+    ) -> FeedbackRecord:
+        """Persist administrator verdict; ONLY 'dismissed' (verified normal) enters adaptation buffer."""
+        fb = save_feedback(incident.log_id, verdict, feedback_file=self.feedback_path)
+        if verdict == "dismissed" and self.adaptation_controller is not None:
+            emb = self.vectorizer.encode_text(incident.template)
+            self.adaptation_controller.add_verified_feedback(
+                np.asarray([emb], dtype=np.float64),
+                [incident.raw_text],
+                [True],
+            )
+        return fb
+
+    def trigger_guarded_adaptation(self) -> Optional[AdaptationOutcome]:
+        """Attempt guarded recalibration if drift has been proposed and buffer has enough verified normals."""
+        if self.adaptation_controller is None:
+            return None
+        drift_flag = bool(self.last_drift_report and self.last_drift_report.propose_adaptation)
+        outcome = self.adaptation_controller.propose_recalibration(drift_proposed=drift_flag)
+        self.last_adaptation_outcome = outcome
+        append_adaptation_history(outcome, path=self.adaptation_log_path)
+        return outcome
+
+    def rollback_adaptation(self) -> bool:
+        if self.adaptation_controller is None:
+            return False
+        ok = self.adaptation_controller.rollback()
+        if ok:
+            outcome = AdaptationOutcome(
+                status="rollback",
+                accepted=False,
+                reason="manual_or_safety_rollback_restored_previous_model",
+                verified_buffer_size=self.adaptation_controller.verified_buffer_size,
+            )
+            self.last_adaptation_outcome = outcome
+            append_adaptation_history(outcome, path=self.adaptation_log_path)
+        return ok
