@@ -81,6 +81,10 @@ class PersistedIncident:
     context_window: List[str]
     metrics: Optional[Dict[str, float]] = None
     admin_verdict: Optional[str] = None
+    source_file: Optional[str] = None
+    batch_id: Optional[str] = None
+    drift_window: Optional[int] = None
+    drift_status: Optional[str] = None
 
 
 class IncrementalLogTailer:
@@ -359,6 +363,11 @@ class EndToEndMonitoringPipeline:
         raw_lines: Sequence[str],
         *,
         metrics_list: Optional[Sequence[Optional[Dict[str, float]]]] = None,
+        source_file: Optional[str] = None,
+        batch_id: Optional[str] = None,
+        log_id_prefix: str = "live",
+        start_index: Optional[int] = None,
+        persist_anomalies: bool = True,
     ) -> List[PersistedIncident]:
         """Process a batch of newly ingested log lines end-to-end without training on them."""
         clean_lines = [str(ln).strip() for ln in raw_lines if ln and str(ln).strip()]
@@ -371,7 +380,8 @@ class EndToEndMonitoringPipeline:
 
         parsed_list = [parse_log_line(ln) for ln in clean_lines]
         embs = np.asarray([self.vectorizer.encode_text(p["template"]) for p in parsed_list], dtype=np.float64)
-        log_ids = [f"live_{self.total_events + i + 1:07d}" for i in range(len(clean_lines))]
+        base_idx = self.total_events if start_index is None else int(start_index)
+        log_ids = [f"{log_id_prefix}_{base_idx + i + 1:07d}" for i in range(len(clean_lines))]
 
         contexts: List[List[str]] = []
         for ln in clean_lines:
@@ -431,6 +441,7 @@ class EndToEndMonitoringPipeline:
                     "recommended_actions": [],
                 }
 
+            dr_now = self.last_drift_report
             rec = PersistedIncident(
                 log_id=detail.result.log_id,
                 timestamp=parsed["timestamp"],
@@ -451,6 +462,10 @@ class EndToEndMonitoringPipeline:
                 recommended_actions=list(diag["recommended_actions"]),
                 context_window=list(detail.result.context_window),
                 metrics=m_dict,
+                source_file=source_file,
+                batch_id=batch_id,
+                drift_window=dr_now.window_index if dr_now else None,
+                drift_status=("SUSTAINED_DRIFT" if dr_now.sustained_drift else ("WINDOW_SHIFT" if dr_now.window_drifted else "STABLE")) if dr_now else "INITIAL",
             )
             processed_records.append(rec)
 
@@ -472,9 +487,10 @@ class EndToEndMonitoringPipeline:
                         self.last_adaptation_outcome = outcome
                         append_adaptation_history(outcome, path=self.adaptation_log_path)
 
-        anomaly_records = [r for r in processed_records if r.is_anomaly]
-        if anomaly_records:
-            append_persisted_incidents_batch(anomaly_records, path=self.incidents_path)
+        if persist_anomalies:
+            anomaly_records = [r for r in processed_records if r.is_anomaly]
+            if anomaly_records:
+                append_persisted_incidents_batch(anomaly_records, path=self.incidents_path)
 
         return processed_records
 
@@ -545,6 +561,16 @@ def process_log_file_in_batches(
     if max_llm_calls is not None:
         pipeline.max_llm_calls = pipeline.llm_calls_used + int(max_llm_calls)
 
+    import hashlib as _hashlib
+
+    source_file = path.name
+    file_hash = _hashlib.sha256(path.read_bytes()).hexdigest()[:12]
+    batch_id = f"{source_file}:{file_hash}"
+    existing_batches = {
+        inc.batch_id for inc in load_persisted_incidents(pipeline.incidents_path) if inc.batch_id
+    }
+    already_persisted = batch_id in existing_batches
+
     tailer = IncrementalLogTailer(path)
     processed_lines = 0
     anomalies_detected = 0
@@ -552,6 +578,8 @@ def process_log_file_in_batches(
     processing_errors = 0
     first_anomaly: Optional[PersistedIncident] = None
     recent_logs: List[str] = []
+    recent_records: List[PersistedIncident] = []
+    sample_anomalies: List[PersistedIncident] = []
     unseen_patterns: List[Dict[str, object]] = []
     gmm_scores: List[float] = []
     oov_scores: List[float] = []
@@ -569,7 +597,15 @@ def process_log_file_in_batches(
                 break
             try:
                 metrics_batch = metrics_provider(len(batch)) if metrics_provider is not None else None
-                records = pipeline.process_events(batch, metrics_list=metrics_batch)
+                records = pipeline.process_events(
+                    batch,
+                    metrics_list=metrics_batch,
+                    source_file=source_file,
+                    batch_id=batch_id,
+                    log_id_prefix=f"file_{file_hash}",
+                    start_index=processed_lines,
+                    persist_anomalies=(not already_persisted),
+                )
                 processed_lines += len(records)
                 for rec in records:
                     gmm_scores.append(rec.gmm_score)
@@ -580,6 +616,8 @@ def process_log_file_in_batches(
                         anomalies_detected += 1
                         if first_anomaly is None:
                             first_anomaly = rec
+                        if len(sample_anomalies) < 8:
+                            sample_anomalies.append(rec)
                     else:
                         normal_events += 1
                     if rec.unseen_template or rec.unseen_token_ratio > 0.0:
@@ -597,6 +635,7 @@ def process_log_file_in_batches(
                         first_drift_window = sust_windows[prev_sustained_count].window_index
                         first_drift_timestamp = records[-1].timestamp if records else None
                 recent_logs = batch[-8:]
+                recent_records = records[-8:]
                 if on_batch is not None:
                     on_batch(
                         processed_lines=processed_lines,
@@ -605,6 +644,7 @@ def process_log_file_in_batches(
                         anomalies_detected=anomalies_detected,
                         last_record=records[-1] if records else None,
                         recent_logs=recent_logs,
+                        recent_records=recent_records,
                         unseen_patterns=unseen_patterns,
                     )
             except Exception as exc:
@@ -616,6 +656,9 @@ def process_log_file_in_batches(
     elapsed = _time.perf_counter() - t0
     return {
         "file_path": str(path),
+        "source_file": source_file,
+        "batch_id": batch_id,
+        "deduplicated": already_persisted,
         "total_lines": int(total_lines),
         "processed_lines": int(processed_lines),
         "remaining_lines": max(0, int(total_lines) - int(processed_lines)),
@@ -625,6 +668,8 @@ def process_log_file_in_batches(
         "elapsed_seconds": round(elapsed, 3),
         "first_anomaly": first_anomaly,
         "recent_logs": recent_logs,
+        "recent_records": recent_records,
+        "sample_anomalies": sample_anomalies,
         "unseen_patterns": unseen_patterns,
         "gmm_scores": gmm_scores,
         "oov_scores": oov_scores,

@@ -10,6 +10,7 @@ import pytest
 from src.detection.monitoring_pipeline import (
     EndToEndMonitoringPipeline,
     IncrementalLogTailer,
+    load_persisted_incidents,
     process_log_file_in_batches,
     save_uploaded_log_file,
 )
@@ -130,3 +131,39 @@ def test_large_150k_microservice_log_file_processing(tmp_path: Path):
     assert summary["anomalies_detected"] >= 3000
     assert progress_calls[-1] == 150_000
     assert pipe.drift_monitor.window_count == 75
+
+
+def test_file_batch_identity_and_deduplication(tmp_path: Path):
+    splits = build_chronological_microservice_dataset(seed=42)
+    model_dir = tmp_path / "model"
+    train_and_calibrate_target_domain(
+        splits, model_dir=model_dir, calibration_percentile=99.0, fusion_weights={"gmm": 0.1, "oov": 0.9}
+    )
+
+    lines = [
+        f"2026-12-11T12:00:{i%60:02d}+00:00 [ERROR] [order-service]: OutOfMemoryError: Java heap space"
+        for i in range(10)
+    ]
+    saved_path, _, _ = save_uploaded_log_file("dup_check.log", ("\n".join(lines) + "\n").encode("utf-8"), upload_dir=tmp_path)
+    inc_path = tmp_path / "inc.jsonl"
+    pipe = EndToEndMonitoringPipeline(
+        model_dir=model_dir,
+        incidents_path=inc_path,
+        adaptation_log_path=tmp_path / "adp.jsonl",
+        feedback_path=tmp_path / "fb.jsonl",
+        llm_budget_fraction=0.0,
+        llm_min_calls=0,
+    )
+
+    s1 = process_log_file_in_batches(pipe, saved_path, batch_size=5, max_llm_calls=0)
+    persisted1 = load_persisted_incidents(inc_path)
+    assert s1["deduplicated"] is False
+    assert len(persisted1) == s1["anomalies_detected"]
+    assert len({r.log_id for r in persisted1}) == len(persisted1)
+    assert all(r.batch_id == s1["batch_id"] and r.source_file == "dup_check.log" for r in persisted1)
+
+    # Re-processing same file must not duplicate persisted incidents
+    s2 = process_log_file_in_batches(pipe, saved_path, batch_size=5, max_llm_calls=0)
+    persisted2 = load_persisted_incidents(inc_path)
+    assert s2["deduplicated"] is True
+    assert len(persisted2) == len(persisted1)

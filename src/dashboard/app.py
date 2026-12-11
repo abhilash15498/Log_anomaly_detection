@@ -387,6 +387,7 @@ with tab_observer:
                 anomalies_detected: int,
                 last_record,
                 recent_logs: list,
+                recent_records: list = None,
                 unseen_patterns: list,
             ) -> None:
                 frac = min(1.0, processed_lines / max(1, total_lines))
@@ -407,13 +408,15 @@ with tab_observer:
                         delta=f"thr {last_record.threshold:.3f} | {'ANOMALY' if last_record.is_anomaly else 'NORMAL'}",
                         delta_color="off",
                     )
+                recs_to_show = recent_records or []
                 rendered_batch = [
-                    f"<div class='log-row log-anomaly'>🚨 <b>[FILE LINE]</b> {ln}</div>"
-                    if any(k in ln.lower() for k in ["outofmemory", "hikaripool", "nullpointer", "panic", "deadlock", "error", "critical"])
-                    else f"<div class='log-row log-normal'>🟢 [FILE LINE] {ln}</div>"
-                    for ln in recent_logs[-8:]
+                    f"<div class='log-row log-anomaly'>🚨 <b>[ANOMALY | {r.severity.upper()}]</b> [{r.timestamp[:19]}] [{r.source}] {r.raw_text} (score={r.combined_score:.3f})</div>"
+                    if r.is_anomaly
+                    else f"<div class='log-row log-normal'>🟢 <b>[NORMAL]</b> [{r.timestamp[:19]}] [{r.source}] {r.raw_text} (score={r.combined_score:.3f})</div>"
+                    for r in recs_to_show[-8:]
                 ]
-                stream_ph.markdown("".join(rendered_batch), unsafe_allow_html=True)
+                if rendered_batch:
+                    stream_ph.markdown("".join(rendered_batch), unsafe_allow_html=True)
                 if unseen_patterns:
                     unseen_ph.dataframe(pd.DataFrame(unseen_patterns[-5:]), use_container_width=True, hide_index=True)
 
@@ -432,13 +435,28 @@ with tab_observer:
                 on_batch=_on_batch_progress,
             )
             rate_pct = (summary["anomalies_detected"] / max(1, summary["processed_lines"])) * 100.0
+            dedup_note = " (existing batch already persisted; duplicates skipped)" if summary.get("deduplicated") else ""
             st.success(
-                f"File processing complete: **{summary['processed_lines']:,}** / **{summary['total_lines']:,}** lines processed "
+                f"File processing complete{dedup_note}: **{summary['processed_lines']:,}** / **{summary['total_lines']:,}** lines processed "
                 f"in **{summary['elapsed_seconds']}s** | **Normal Events:** {summary['normal_events']:,} | "
                 f"**Anomalies Detected:** {summary['anomalies_detected']:,} ({rate_pct:.2f}%) | "
                 f"**Processing Errors:** {summary['processing_errors']}"
             )
+            # Show actual anomaly + normal predictions in stream panel after completion
+            preview_recs = list(summary.get("sample_anomalies", [])[:4]) + list(summary.get("recent_records", [])[-4:])
+            if preview_recs:
+                stream_ph.markdown(
+                    "".join(
+                        f"<div class='log-row log-anomaly'>🚨 <b>[ANOMALY | {r.severity.upper()}]</b> [{r.timestamp[:19]}] [{r.source}] {r.raw_text} (score={r.combined_score:.3f})</div>"
+                        if r.is_anomaly
+                        else f"<div class='log-row log-normal'>🟢 <b>[NORMAL]</b> [{r.timestamp[:19]}] [{r.source}] {r.raw_text} (score={r.combined_score:.3f})</div>"
+                        for r in preview_recs
+                    ),
+                    unsafe_allow_html=True,
+                )
             st.session_state["last_file_eval"] = {
+                "batch_id": summary["batch_id"],
+                "source_file": summary["source_file"],
                 "processed_lines": summary["processed_lines"],
                 "normal_events": summary["normal_events"],
                 "anomalies_detected": summary["anomalies_detected"],
@@ -740,260 +758,365 @@ with tab_ops:
                 st.warning("Dismissed as false alarm and added to verified-normal adaptation buffer.")
                 st.rerun()
 
-# -------------------------------------------------------------------
-# TAB 2: ACTIVE INCIDENT QUEUE & AUDIT (BENCHMARK DATASET)
-# -------------------------------------------------------------------
-with tab_audit:
-    col_kpi1, col_kpi2, col_kpi3, col_kpi4 = st.columns(4)
+def _render_uploaded_audit_view(pipeline_obj) -> None:
+    """Render Tab 3 Incident Audit exclusively from persisted uploaded-file incidents (never HDFS)."""
+    all_persisted = load_persisted_incidents()
+    file_eval = st.session_state.get("last_file_eval")
+    file_incidents = [i for i in all_persisted if i.batch_id]
+    if not file_incidents:
+        st.info("No uploaded microservice log incidents persisted yet. Process a file in Tab 1 first.")
+        return
 
-    all_details = detect_detailed(limit=1000)
-    gmm_arr = np.asarray([d.gmm_calibrated_score for d in all_details], dtype=np.float64)
-    oov_arr = np.asarray([d.oov_calibrated_score for d in all_details], dtype=np.float64)
-    dis_arr = compute_disagreement(gmm_arr, oov_arr) if len(all_details) else np.empty(0)
-    prio_arr = compute_priority_scores(gmm_arr, oov_arr, disagreement_weight=0.25) if len(all_details) else np.empty(0)
+    batches = list(dict.fromkeys(i.batch_id for i in reversed(file_incidents) if i.batch_id))
+    default_batch = file_eval["batch_id"] if (file_eval and file_eval.get("batch_id") in batches) else batches[0]
+    sel_batch = st.selectbox("Select Uploaded File Batch:", batches, index=batches.index(default_batch), key="tab3_batch_sel")
+    batch_incidents = [i for i in file_incidents if i.batch_id == sel_batch]
+    batch_incidents.sort(key=lambda i: i.combined_score, reverse=True)
 
-    # Drift status on current batch vs calibration reference
-    drift_status_label = "STABLE"
-    drift_detail_txt = "0 drifted windows"
-    if len(all_details) >= 20:
-        _, _, _cfg_dash = load_models()
-        _refs = _cfg_dash.get("calibration_references", {})
-        _g_ref = np.asarray(_refs.get("gmm", gmm_arr), dtype=np.float64)
-        _o_ref = np.asarray(_refs.get("oov", oov_arr), dtype=np.float64)
-        # Compare calibrated batch against uniform [0,1] / reference baseline
-        _mon = DriftMonitor(
-            np.linspace(0.0, 1.0, max(10, len(_g_ref)))[: len(_g_ref)],
-            np.zeros_like(_o_ref),
-            persistence_windows=2,
-        )
-        _rep = _mon.update(gmm_arr, oov_arr, np.asarray([float(d.unseen_template) for d in all_details]))
-        if _rep.sustained_drift:
-            drift_status_label = "SUSTAINED DRIFT"
-        elif _rep.window_drifted:
-            drift_status_label = "WINDOW SHIFT"
-        drift_detail_txt = f"W_gmm={_rep.gmm_wasserstein:.3f} | W_oov={_rep.oov_wasserstein:.3f}"
-
-    # Alert Budget Selector (Phase 9)
-    budget_col1, budget_col2 = st.columns([1, 3])
-    with budget_col1:
-        selected_budget = st.selectbox(
-            "Alert Diagnosis Budget:",
-            list(DEFAULT_BUDGETS),
-            index=2,
-            format_func=lambda b: f"{b * 100:.1f}%",
-        )
-    budget_sel = (
-        select_under_budget(prio_arr, budget_fraction=selected_budget, strategy="budget_aware")
-        if len(prio_arr)
-        else None
+    total_ingested = (
+        file_eval["processed_lines"]
+        if (file_eval and file_eval.get("batch_id") == sel_batch)
+        else len(batch_incidents)
     )
-    selected_idx_set = set(budget_sel.selected_indices.tolist()) if budget_sel else set()
-    deferred_idx_set = set(budget_sel.deferred_indices.tolist()) if budget_sel else set()
-
-    anomalies_list = [d for d in all_details if d.result.is_anomaly]
-    unseen_in_batch = [d for d in all_details if d.unseen_template or d.unseen_token_ratio > 0.0]
+    source_name = batch_incidents[0].source_file or sel_batch.split(":")[0]
+    unseen_cnt = sum(1 for i in batch_incidents if i.unseen_template or i.unseen_token_ratio > 0.0)
     fb_summary = get_feedback_summary()
-    adapt_history = st.session_state.get("adaptation_history", {"accepted": 0, "rejected": 0, "state": "Idle (Awaiting Verified Feedback)"})
 
-    with budget_col2:
-        st.info(
-            f"**Drift Status:** `{drift_status_label}` ({drift_detail_txt}) | "
-            f"**Budget ({selected_budget*100:.1f}%):** {len(selected_idx_set)} Selected / {len(deferred_idx_set)} Deferred | "
-            f"**Adaptation State:** {adapt_history['state']} "
-            f"(Accepted: {adapt_history['accepted']}, Rejected: {adapt_history['rejected']})"
-        )
+    k1, k2, k3, k4 = st.columns(4)
+    k1.markdown(f"<div class='kpi-card'><div class='kpi-label'>Ingested Logs</div><div class='kpi-value'>{total_ingested:,}</div><div class='kpi-sub'>{source_name}</div></div>", unsafe_allow_html=True)
+    k2.markdown(f"<div class='kpi-card'><div class='kpi-label'>Flagged Incidents</div><div class='kpi-value'>{len(batch_incidents):,}</div><div class='kpi-sub'>{len(batch_incidents)/max(1, total_ingested)*100:.2f}% anomaly rate</div></div>", unsafe_allow_html=True)
+    k3.markdown(f"<div class='kpi-card'><div class='kpi-label'>Active Architecture</div><div class='kpi-value'>GMM + OOV</div><div class='kpi-sub'>{unseen_cnt:,} unseen OOV event(s)</div></div>", unsafe_allow_html=True)
+    k4.markdown(f"<div class='kpi-card'><div class='kpi-label'>Admin Triage Actions</div><div class='kpi-value'>{fb_summary['total']}</div><div class='kpi-sub'>{fb_summary['confirmed']} Confirmed | {fb_summary['dismissed']} Suppressed</div></div>", unsafe_allow_html=True)
 
-    with col_kpi1:
-        st.markdown(f"""
-        <div class="kpi-card">
-            <div class="kpi-label">Ingested Logs</div>
-            <div class="kpi-value">{len(all_details):,}</div>
-            <div class="kpi-sub">Preprocessed HDFS Stream</div>
-        </div>
-        """, unsafe_allow_html=True)
-    with col_kpi2:
-        st.markdown(f"""
-        <div class="kpi-card">
-            <div class="kpi-label">Flagged Incidents</div>
-            <div class="kpi-value">{len(anomalies_list)}</div>
-            <div class="kpi-sub">{len(anomalies_list)/max(1, len(all_details))*100:.1f}% deviation rate</div>
-        </div>
-        """, unsafe_allow_html=True)
-    with col_kpi3:
-        st.markdown(f"""
-        <div class="kpi-card">
-            <div class="kpi-label">Active Architecture</div>
-            <div class="kpi-value">GMM + OOV</div>
-            <div class="kpi-sub">{len(unseen_in_batch)} unseen OOV pattern(s)</div>
-        </div>
-        """, unsafe_allow_html=True)
-    with col_kpi4:
-        st.markdown(f"""
-        <div class="kpi-card">
-            <div class="kpi-label">Admin Triage Actions</div>
-            <div class="kpi-value">{fb_summary['total']}</div>
-            <div class="kpi-sub">{fb_summary['confirmed']} Confirmed | {fb_summary['dismissed']} Suppressed</div>
-        </div>
-        """, unsafe_allow_html=True)
+    if file_eval and file_eval.get("batch_id") == sel_batch:
+        dw = file_eval.get("first_drift_window")
+        dt = file_eval.get("first_drift_timestamp")
+        st.info(f"**Batch ID:** `{sel_batch}` | **First Sustained Drift Window:** `{dw if dw is not None else 'None'}` (`{dt or 'N/A'}`)")
 
     st.markdown("<br>", unsafe_allow_html=True)
+    col_q, col_inv = st.columns([1, 2])
+    with col_q:
+        st.markdown("#### 🚨 Uploaded File Incident Queue")
+        q_filter = st.text_input("🔍 Filter by Incident ID or Service:", placeholder="e.g. file_ or order-service", key="tab3_file_search")
+        filtered = (
+            [i for i in batch_incidents if q_filter.lower() in i.log_id.lower() or q_filter.lower() in i.source.lower()]
+            if q_filter
+            else batch_incidents
+        )
+        preview_slice = filtered[:500]
+        df_up = pd.DataFrame([
+            {
+                "Incident ID": i.log_id,
+                "Service": i.source,
+                "Combined": f"{i.combined_score:.3f}",
+                "GMM": f"{i.gmm_score:.3f}",
+                "OOV": f"{i.oov_score:.3f}",
+                "Disagree": f"{i.disagreement_score:.3f}",
+                "Drift Win": i.drift_window if i.drift_window is not None else "-",
+            }
+            for i in preview_slice
+        ])
+        st.caption(f"Showing top {len(preview_slice):,} of {len(filtered):,} persisted incidents. **Click a row to inspect:**")
+        sel_ev = st.dataframe(df_up, use_container_width=True, height=460, selection_mode="single-row", on_select="rerun", key="tab3_file_df")
+        sel_rows = sel_ev.selection.rows if sel_ev else []
+        active_inc = preview_slice[sel_rows[0]] if (sel_rows and sel_rows[0] < len(preview_slice)) else preview_slice[0]
 
-    if not anomalies_list:
-        st.info("No anomalies exceeded the calibrated GMM + OOV threshold in the current batch.")
+    with col_inv:
+        st.markdown(f"#### 📋 Incident Investigation: `{active_inc.log_id}`")
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("GMM Score", f"{active_inc.gmm_score:.3f}")
+        m2.metric("OOV Score", f"{active_inc.oov_score:.3f}")
+        m3.metric("Hybrid Score", f"{active_inc.combined_score:.3f}", delta=f"thr {active_inc.threshold:.3f}", delta_color="off")
+        m4.metric("Disagreement |G - O|", f"{active_inc.disagreement_score:.3f}", delta=f"Drift: {active_inc.drift_status or 'N/A'}", delta_color="off")
+
+        st.code(active_inc.raw_text, language="text")
+        st.caption(f"Timestamp: `{active_inc.timestamp}` | Service: `{active_inc.source}` | Template: `{active_inc.template}`")
+        st.markdown("**Chronological Log Context:**")
+        for ctx_ln in active_inc.context_window:
+            cls = "log-anomaly" if ctx_ln == active_inc.raw_text else "log-normal"
+            tag = "🔴 [ROOT EVENT]" if ctx_ln == active_inc.raw_text else "⚪ [CONTEXT]"
+            st.markdown(f"<div class='log-row {cls}'>{tag} {ctx_ln}</div>", unsafe_allow_html=True)
+
+        st.markdown(f"**Diagnosis (`{active_inc.diagnosis_status}`):** {active_inc.explanation}")
+        for act in active_inc.recommended_actions:
+            st.code(act, language="bash")
+
+        fb1, fb2 = st.columns(2)
+        with fb1:
+            if st.button("✅ Confirm Incident", key=f"t3_conf_{active_inc.log_id}", use_container_width=True) and pipeline_obj is not None:
+                pipeline_obj.submit_admin_feedback(active_inc, "confirmed")
+                st.success("Confirmed anomaly recorded.")
+                st.rerun()
+        with fb2:
+            if st.button("❌ Suppress Alert (Verified Normal)", key=f"t3_dism_{active_inc.log_id}", use_container_width=True) and pipeline_obj is not None:
+                pipeline_obj.submit_admin_feedback(active_inc, "dismissed")
+                st.warning("Dismissed and added to verified-normal adaptation buffer.")
+                st.rerun()
+
+
+# -------------------------------------------------------------------
+# TAB 3: ACTIVE INCIDENT QUEUE & AUDIT (BENCHMARK OR UPLOADED LOG)
+# -------------------------------------------------------------------
+with tab_audit:
+    audit_source = st.radio(
+        "Audit Data Source:",
+        ["HDFS Benchmark", "Uploaded Microservice Log"],
+        horizontal=True,
+        key="tab3_audit_source",
+    )
+    if audit_source == "Uploaded Microservice Log":
+        _render_uploaded_audit_view(pipeline)
     else:
-        col_queue, col_investigation = st.columns([1, 2])
+        col_kpi1, col_kpi2, col_kpi3, col_kpi4 = st.columns(4)
 
-        with col_queue:
-            st.markdown("#### 🚨 Flagged Incident Queue")
+        all_details = detect_detailed(limit=1000)
+        gmm_arr = np.asarray([d.gmm_calibrated_score for d in all_details], dtype=np.float64)
+        oov_arr = np.asarray([d.oov_calibrated_score for d in all_details], dtype=np.float64)
+        dis_arr = compute_disagreement(gmm_arr, oov_arr) if len(all_details) else np.empty(0)
+        prio_arr = compute_priority_scores(gmm_arr, oov_arr, disagreement_weight=0.25) if len(all_details) else np.empty(0)
 
-            anomalies_list.sort(key=lambda d: d.hybrid_score, reverse=True)
+        # Drift status on current batch vs calibration reference
+        drift_status_label = "STABLE"
+        drift_detail_txt = "0 drifted windows"
+        if len(all_details) >= 20:
+            _, _, _cfg_dash = load_models()
+            _refs = _cfg_dash.get("calibration_references", {})
+            _g_ref = np.asarray(_refs.get("gmm", gmm_arr), dtype=np.float64)
+            _o_ref = np.asarray(_refs.get("oov", oov_arr), dtype=np.float64)
+            # Compare calibrated batch against uniform [0,1] / reference baseline
+            _mon = DriftMonitor(
+                np.linspace(0.0, 1.0, max(10, len(_g_ref)))[: len(_g_ref)],
+                np.zeros_like(_o_ref),
+                persistence_windows=2,
+            )
+            _rep = _mon.update(gmm_arr, oov_arr, np.asarray([float(d.unseen_template) for d in all_details]))
+            if _rep.sustained_drift:
+                drift_status_label = "SUSTAINED DRIFT"
+            elif _rep.window_drifted:
+                drift_status_label = "WINDOW SHIFT"
+            drift_detail_txt = f"W_gmm={_rep.gmm_wasserstein:.3f} | W_oov={_rep.oov_wasserstein:.3f}"
 
-            search_filter = st.text_input("🔍 Filter by Log ID:", placeholder="e.g. log_0000761", key="search_log_id")
-            filtered_anomalies = (
-                [d for d in anomalies_list if search_filter.lower() in d.result.log_id.lower()]
-                if search_filter
-                else anomalies_list
+        # Alert Budget Selector (Phase 9)
+        budget_col1, budget_col2 = st.columns([1, 3])
+        with budget_col1:
+            selected_budget = st.selectbox(
+                "Alert Diagnosis Budget:",
+                list(DEFAULT_BUDGETS),
+                index=2,
+                format_func=lambda b: f"{b * 100:.1f}%",
+            )
+        budget_sel = (
+            select_under_budget(prio_arr, budget_fraction=selected_budget, strategy="budget_aware")
+            if len(prio_arr)
+            else None
+        )
+        selected_idx_set = set(budget_sel.selected_indices.tolist()) if budget_sel else set()
+        deferred_idx_set = set(budget_sel.deferred_indices.tolist()) if budget_sel else set()
+
+        anomalies_list = [d for d in all_details if d.result.is_anomaly]
+        unseen_in_batch = [d for d in all_details if d.unseen_template or d.unseen_token_ratio > 0.0]
+        fb_summary = get_feedback_summary()
+        adapt_history = st.session_state.get("adaptation_history", {"accepted": 0, "rejected": 0, "state": "Idle (Awaiting Verified Feedback)"})
+
+        with budget_col2:
+            st.info(
+                f"**Drift Status:** `{drift_status_label}` ({drift_detail_txt}) | "
+                f"**Budget ({selected_budget*100:.1f}%):** {len(selected_idx_set)} Selected / {len(deferred_idx_set)} Deferred | "
+                f"**Adaptation State:** {adapt_history['state']} "
+                f"(Accepted: {adapt_history['accepted']}, Rejected: {adapt_history['rejected']})"
             )
 
-            df_preview = pd.DataFrame([
-                {
-                    "Incident ID": d.result.log_id,
-                    "Combined": f"{d.hybrid_score:.3f}",
-                    "GMM": f"{d.gmm_calibrated_score:.3f}",
-                    "OOV": f"{d.oov_calibrated_score:.3f}",
-                    "Disagree": f"{abs(d.gmm_calibrated_score - d.oov_calibrated_score):.3f}",
-                    "Unseen": "Yes" if d.unseen_template else "No",
-                }
-                for d in filtered_anomalies
-            ])
-
-            st.caption(f"Showing {len(filtered_anomalies)} flagged incidents. **Click any row to inspect:**")
-            selection_event = st.dataframe(
-                df_preview,
-                use_container_width=True,
-                height=460,
-                selection_mode="single-row",
-                on_select="rerun",
-            )
-
-            selected_row_indices = selection_event.selection.rows if selection_event else []
-            if selected_row_indices and selected_row_indices[0] < len(filtered_anomalies):
-                active_detail = filtered_anomalies[selected_row_indices[0]]
-            else:
-                active_detail = filtered_anomalies[0] if filtered_anomalies else anomalies_list[0]
-
-            if unseen_in_batch:
-                with st.expander(f"🔎 Detected Unseen Log Patterns ({len(unseen_in_batch)})"):
-                    unseen_df = pd.DataFrame([
-                        {
-                            "Log ID": d.result.log_id,
-                            "Unseen Template": d.unseen_template,
-                            "Token Novelty": f"{d.unseen_token_ratio:.2f}",
-                            "Template": d.template,
-                        }
-                        for d in unseen_in_batch[:50]
-                    ])
-                    st.dataframe(unseen_df, use_container_width=True, hide_index=True)
-
-        with col_investigation:
-            active_anomaly = active_detail.result
+        with col_kpi1:
             st.markdown(f"""
-            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; border-bottom: 2px solid #CBD5E1; padding-bottom: 8px;">
-                <span style="font-size: 22px; font-weight: 800; color: #0F172A;">📋 Incident Investigation: <code style="font-size: 20px; color: #2563EB; font-weight: 700; background: #EEF2FF; padding: 2px 8px; border-radius: 4px;">{active_anomaly.log_id}</code></span>
-                <span class="badge-medium">GMM + OOV HYBRID</span>
+            <div class="kpi-card">
+                <div class="kpi-label">Ingested Logs</div>
+                <div class="kpi-value">{len(all_details):,}</div>
+                <div class="kpi-sub">Preprocessed HDFS Stream</div>
+            </div>
+            """, unsafe_allow_html=True)
+        with col_kpi2:
+            st.markdown(f"""
+            <div class="kpi-card">
+                <div class="kpi-label">Flagged Incidents</div>
+                <div class="kpi-value">{len(anomalies_list)}</div>
+                <div class="kpi-sub">{len(anomalies_list)/max(1, len(all_details))*100:.1f}% deviation rate</div>
+            </div>
+            """, unsafe_allow_html=True)
+        with col_kpi3:
+            st.markdown(f"""
+            <div class="kpi-card">
+                <div class="kpi-label">Active Architecture</div>
+                <div class="kpi-value">GMM + OOV</div>
+                <div class="kpi-sub">{len(unseen_in_batch)} unseen OOV pattern(s)</div>
+            </div>
+            """, unsafe_allow_html=True)
+        with col_kpi4:
+            st.markdown(f"""
+            <div class="kpi-card">
+                <div class="kpi-label">Admin Triage Actions</div>
+                <div class="kpi-value">{fb_summary['total']}</div>
+                <div class="kpi-sub">{fb_summary['confirmed']} Confirmed | {fb_summary['dismissed']} Suppressed</div>
             </div>
             """, unsafe_allow_html=True)
 
-            m1, m2, m3, m4 = st.columns(4)
-            m1.metric(
-                "GMM Calibrated Score",
-                f"{active_detail.gmm_calibrated_score:.3f}",
-                delta=f"raw {active_detail.gmm_raw_score:.2f} | thr {active_detail.gmm_threshold:.2f}",
-                delta_color="off",
-            )
-            m2.metric(
-                "OOV Calibrated Score",
-                f"{active_detail.oov_calibrated_score:.3f}",
-                delta=f"raw {active_detail.oov_raw_score:.2f} | thr {active_detail.oov_threshold:.2f}",
-                delta_color="off",
-            )
-            m3.metric(
-                "Combined GMM + OOV",
-                f"{active_detail.hybrid_score:.3f}",
-                delta=f"thr {active_detail.hybrid_threshold:.3f}",
-                delta_color="off",
-            )
-            m4.metric(
-                "Disagreement |G - O|",
-                f"{abs(active_detail.gmm_calibrated_score - active_detail.oov_calibrated_score):.3f}",
-                delta="Budget-Aware Signal",
-                delta_color="off",
-            )
+        st.markdown("<br>", unsafe_allow_html=True)
 
-            if active_detail.unseen_template or active_detail.unseen_token_ratio > 0.0:
-                st.warning(
-                    f"**Unseen Pattern Detected:** `unseen_template={active_detail.unseen_template}`, "
-                    f"`unseen_token_ratio={active_detail.unseen_token_ratio:.2f}` — Template: `{active_detail.template}`"
+        if not anomalies_list:
+            st.info("No anomalies exceeded the calibrated GMM + OOV threshold in the current batch.")
+        else:
+            col_queue, col_investigation = st.columns([1, 2])
+
+            with col_queue:
+                st.markdown("#### 🚨 Flagged Incident Queue")
+
+                anomalies_list.sort(key=lambda d: d.hybrid_score, reverse=True)
+
+                search_filter = st.text_input("🔍 Filter by Log ID:", placeholder="e.g. log_0000761", key="search_log_id")
+                filtered_anomalies = (
+                    [d for d in anomalies_list if search_filter.lower() in d.result.log_id.lower()]
+                    if search_filter
+                    else anomalies_list
                 )
 
-            st.markdown("**Chronological Log Sequence (Temporal Context):**")
-            mid_idx = len(active_anomaly.context_window) // 2
-            timeline_html = []
-            for idx, line in enumerate(active_anomaly.context_window):
-                if idx == mid_idx:
-                    timeline_html.append(f"<div class='log-row log-anomaly'>🔴 <b>[ROOT EVENT]</b> {line}</div>")
+                df_preview = pd.DataFrame([
+                    {
+                        "Incident ID": d.result.log_id,
+                        "Combined": f"{d.hybrid_score:.3f}",
+                        "GMM": f"{d.gmm_calibrated_score:.3f}",
+                        "OOV": f"{d.oov_calibrated_score:.3f}",
+                        "Disagree": f"{abs(d.gmm_calibrated_score - d.oov_calibrated_score):.3f}",
+                        "Unseen": "Yes" if d.unseen_template else "No",
+                    }
+                    for d in filtered_anomalies
+                ])
+
+                st.caption(f"Showing {len(filtered_anomalies)} flagged incidents. **Click any row to inspect:**")
+                selection_event = st.dataframe(
+                    df_preview,
+                    use_container_width=True,
+                    height=460,
+                    selection_mode="single-row",
+                    on_select="rerun",
+                )
+
+                selected_row_indices = selection_event.selection.rows if selection_event else []
+                if selected_row_indices and selected_row_indices[0] < len(filtered_anomalies):
+                    active_detail = filtered_anomalies[selected_row_indices[0]]
                 else:
-                    timeline_html.append(f"<div class='log-row log-normal'>⚪ [CONTEXT] {line}</div>")
-            st.markdown("".join(timeline_html), unsafe_allow_html=True)
+                    active_detail = filtered_anomalies[0] if filtered_anomalies else anomalies_list[0]
 
-            st.markdown("<br>", unsafe_allow_html=True)
+                if unseen_in_batch:
+                    with st.expander(f"🔎 Detected Unseen Log Patterns ({len(unseen_in_batch)})"):
+                        unseen_df = pd.DataFrame([
+                            {
+                                "Log ID": d.result.log_id,
+                                "Unseen Template": d.unseen_template,
+                                "Token Novelty": f"{d.unseen_token_ratio:.2f}",
+                                "Template": d.template,
+                            }
+                            for d in unseen_in_batch[:50]
+                        ])
+                        st.dataframe(unseen_df, use_container_width=True, hide_index=True)
 
-            if "diagnosis_cache" not in st.session_state:
-                st.session_state.diagnosis_cache = {}
-
-            if active_anomaly.log_id not in st.session_state.diagnosis_cache:
-                with st.spinner("AI Engine generating operational diagnosis..."):
-                    report = diagnose_anomaly(active_anomaly)
-                    st.session_state.diagnosis_cache[active_anomaly.log_id] = report
-            else:
-                report = st.session_state.diagnosis_cache[active_anomaly.log_id]
-
-            badge_class = f"badge-{report.severity}"
-            st.markdown(f"""
-            <div style="background: #182030; border: 1px solid #2A364F; border-radius: 8px; padding: 18px; margin-bottom: 16px;">
-                <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px;">
-                    <span style="font-weight: 700; font-size: 15px; color: #F8FAFC;">🤖 Autonomous AI Root-Cause Diagnosis</span>
-                    <span class="{badge_class}">{report.severity.upper()} SEVERITY</span>
+            with col_investigation:
+                active_anomaly = active_detail.result
+                st.markdown(f"""
+                <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; border-bottom: 2px solid #CBD5E1; padding-bottom: 8px;">
+                    <span style="font-size: 22px; font-weight: 800; color: #0F172A;">📋 Incident Investigation: <code style="font-size: 20px; color: #2563EB; font-weight: 700; background: #EEF2FF; padding: 2px 8px; border-radius: 4px;">{active_anomaly.log_id}</code></span>
+                    <span class="badge-medium">GMM + OOV HYBRID</span>
                 </div>
-                <div style="font-size: 13.5px; line-height: 1.6; color: #CBD5E1;">
-                    {report.explanation}
+                """, unsafe_allow_html=True)
+
+                m1, m2, m3, m4 = st.columns(4)
+                m1.metric(
+                    "GMM Calibrated Score",
+                    f"{active_detail.gmm_calibrated_score:.3f}",
+                    delta=f"raw {active_detail.gmm_raw_score:.2f} | thr {active_detail.gmm_threshold:.2f}",
+                    delta_color="off",
+                )
+                m2.metric(
+                    "OOV Calibrated Score",
+                    f"{active_detail.oov_calibrated_score:.3f}",
+                    delta=f"raw {active_detail.oov_raw_score:.2f} | thr {active_detail.oov_threshold:.2f}",
+                    delta_color="off",
+                )
+                m3.metric(
+                    "Combined GMM + OOV",
+                    f"{active_detail.hybrid_score:.3f}",
+                    delta=f"thr {active_detail.hybrid_threshold:.3f}",
+                    delta_color="off",
+                )
+                m4.metric(
+                    "Disagreement |G - O|",
+                    f"{abs(active_detail.gmm_calibrated_score - active_detail.oov_calibrated_score):.3f}",
+                    delta="Budget-Aware Signal",
+                    delta_color="off",
+                )
+
+                if active_detail.unseen_template or active_detail.unseen_token_ratio > 0.0:
+                    st.warning(
+                        f"**Unseen Pattern Detected:** `unseen_template={active_detail.unseen_template}`, "
+                        f"`unseen_token_ratio={active_detail.unseen_token_ratio:.2f}` — Template: `{active_detail.template}`"
+                    )
+
+                st.markdown("**Chronological Log Sequence (Temporal Context):**")
+                mid_idx = len(active_anomaly.context_window) // 2
+                timeline_html = []
+                for idx, line in enumerate(active_anomaly.context_window):
+                    if idx == mid_idx:
+                        timeline_html.append(f"<div class='log-row log-anomaly'>🔴 <b>[ROOT EVENT]</b> {line}</div>")
+                    else:
+                        timeline_html.append(f"<div class='log-row log-normal'>⚪ [CONTEXT] {line}</div>")
+                st.markdown("".join(timeline_html), unsafe_allow_html=True)
+
+                st.markdown("<br>", unsafe_allow_html=True)
+
+                if "diagnosis_cache" not in st.session_state:
+                    st.session_state.diagnosis_cache = {}
+
+                if active_anomaly.log_id not in st.session_state.diagnosis_cache:
+                    with st.spinner("AI Engine generating operational diagnosis..."):
+                        report = diagnose_anomaly(active_anomaly)
+                        st.session_state.diagnosis_cache[active_anomaly.log_id] = report
+                else:
+                    report = st.session_state.diagnosis_cache[active_anomaly.log_id]
+
+                badge_class = f"badge-{report.severity}"
+                st.markdown(f"""
+                <div style="background: #182030; border: 1px solid #2A364F; border-radius: 8px; padding: 18px; margin-bottom: 16px;">
+                    <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px;">
+                        <span style="font-weight: 700; font-size: 15px; color: #F8FAFC;">🤖 Autonomous AI Root-Cause Diagnosis</span>
+                        <span class="{badge_class}">{report.severity.upper()} SEVERITY</span>
+                    </div>
+                    <div style="font-size: 13.5px; line-height: 1.6; color: #CBD5E1;">
+                        {report.explanation}
+                    </div>
                 </div>
-            </div>
-            """, unsafe_allow_html=True)
+                """, unsafe_allow_html=True)
 
-            st.markdown("**Recommended Operational Remediation Playbook:**")
-            for act in report.recommended_actions:
-                st.code(act, language="bash")
+                st.markdown("**Recommended Operational Remediation Playbook:**")
+                for act in report.recommended_actions:
+                    st.code(act, language="bash")
 
-            st.markdown("---")
-            st.markdown("**Administrator Triage & Sensitivity Feedback:**")
-            col_btn1, col_btn2 = st.columns(2)
-            with col_btn1:
-                if st.button("✅ Confirm Incident (Valid Anomaly)", key=f"btn_conf_{active_anomaly.log_id}", use_container_width=True):
-                    save_feedback(active_anomaly.log_id, "confirmed")
-                    persist_adapted_thresholds()
-                    st.success("Incident confirmed. SRE incident ticket generated.")
-                    time.sleep(0.5)
-                    st.rerun()
+                st.markdown("---")
+                st.markdown("**Administrator Triage & Sensitivity Feedback:**")
+                col_btn1, col_btn2 = st.columns(2)
+                with col_btn1:
+                    if st.button("✅ Confirm Incident (Valid Anomaly)", key=f"btn_conf_{active_anomaly.log_id}", use_container_width=True):
+                        save_feedback(active_anomaly.log_id, "confirmed")
+                        persist_adapted_thresholds()
+                        st.success("Incident confirmed. SRE incident ticket generated.")
+                        time.sleep(0.5)
+                        st.rerun()
 
-            with col_btn2:
-                if st.button("❌ Suppress Alert (Mark False Alarm)", key=f"btn_dism_{active_anomaly.log_id}", use_container_width=True):
-                    save_feedback(active_anomaly.log_id, "dismissed")
-                    new_cutoff = persist_adapted_thresholds()
-                    cutoff_txt = f" (Threshold adapted to {new_cutoff:.4f})" if new_cutoff else ""
-                    st.warning(f"Alert suppressed. Detection sensitivity automatically adapted{cutoff_txt}.")
-                    time.sleep(0.5)
-                    st.rerun()
+                with col_btn2:
+                    if st.button("❌ Suppress Alert (Mark False Alarm)", key=f"btn_dism_{active_anomaly.log_id}", use_container_width=True):
+                        save_feedback(active_anomaly.log_id, "dismissed")
+                        new_cutoff = persist_adapted_thresholds()
+                        cutoff_txt = f" (Threshold adapted to {new_cutoff:.4f})" if new_cutoff else ""
+                        st.warning(f"Alert suppressed. Detection sensitivity automatically adapted{cutoff_txt}.")
+                        time.sleep(0.5)
+                        st.rerun()
 
 # -------------------------------------------------------------------
 # TAB 3: MULTI-DATASET BENCHMARK & MODEL COMPARISON
