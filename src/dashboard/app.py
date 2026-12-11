@@ -425,7 +425,7 @@ with tab_observer:
                 active_file_path,
                 batch_size=1000,
                 total_lines=total_file_lines,
-                max_llm_calls=3,
+                max_llm_calls=0,
                 metrics_provider=_sample_batch_metrics if sample_metrics else None,
                 on_batch=_on_batch_progress,
             )
@@ -438,6 +438,19 @@ with tab_observer:
             if summary["first_anomaly"] is not None:
                 anomaly_detected = True
                 inc0 = summary["first_anomaly"]
+                with st.spinner("Running Groq AI root-cause diagnosis on top detected incident..."):
+                    det_res = DetectionResult(
+                        log_id=inc0.log_id,
+                        anomaly_score=inc0.combined_score,
+                        is_anomaly=True,
+                        threshold_used=inc0.threshold,
+                        context_window=inc0.context_window,
+                    )
+                    diag = pipeline._diagnose_under_budget(det_res, inc0.metrics)
+                    inc0.diagnosis_status = str(diag["diagnosis_status"])
+                    inc0.severity = str(diag["severity"])
+                    inc0.explanation = str(diag["explanation"])
+                    inc0.recommended_actions = list(diag["recommended_actions"])
                 target_incident = {
                     "incident": inc0,
                     "line": inc0.raw_text,
