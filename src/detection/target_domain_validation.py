@@ -40,17 +40,24 @@ def _normal_templates(rng: np.random.Generator) -> List[Tuple[str, str, str]]:
         # 1. Authentication success
         ("INFO", "auth-service", f"Token validated successfully for user_id={uid}"),
         ("INFO", "auth-service", f"User login succeeded for user_id={uid} method=oauth2"),
+        ("INFO", "auth-service", f"User authenticated successfully user_id={uid}"),
         # 2. API health checks
         ("INFO", "web-gateway", f"GET /api/v1/health status=200 duration={dur}ms"),
         ("INFO", "api-gateway", f"Readiness probe /healthz status=200 duration={dur}ms"),
+        ("INFO", "order-service", "Health check passed status=200"),
         # 3. Successful HTTP requests
         ("INFO", "web-gateway", f"GET /api/v1/products status=200 duration={dur}ms"),
         ("INFO", "web-gateway", f"GET /api/v1/user/profile status=200 duration={dur}ms"),
+        ("INFO", "order-service", f"Request completed status=200 duration={dur}ms"),
         ("INFO", "payment-service", "Payment processed via gateway provider status=SUCCESS"),
+        ("INFO", "payment-service", f"Payment processed successfully transaction_id={oid}"),
         # 4. Database query success
         ("INFO", "inventory-service", f"DB query SELECT stock_count rows={rows} duration={dur}ms status=OK"),
+        ("INFO", "web-gateway", f"Database query completed duration={dur}ms"),
         ("INFO", "order-service", f"Order order_{oid} created, dispatching payment event"),
+        ("INFO", "inventory-service", f"Order order_{oid} created successfully"),
         ("INFO", "inventory-service", f"Inventory reservation confirmed for item_{iid}"),
+        ("INFO", "inventory-service", f"Inventory reservation confirmed item_id={iid}"),
         # 5. Cache hits and misses
         ("INFO", "cache-service", f"Redis cache HIT key=session_{uid} latency=2ms"),
         ("INFO", "cache-service", f"Redis cache MISS key=catalog_{iid} fallback=postgres duration={dur}ms"),
@@ -209,7 +216,7 @@ def train_and_calibrate_target_domain(
     fit_templates = [parse_log_line(ln)["template"] for ln in fit_lines]
     fit_embs = np.asarray([vec.encode_text(t) for t in fit_templates], dtype=np.float64)
 
-    gmm = GMMDetector(n_components=5, pca_components=16, reg_covar=1e-5, random_state=seed)
+    gmm = GMMDetector(n_components=5, pca_components=None, reg_covar=1e-3, random_state=seed)
     gmm.fit(fit_embs)
     gmm.save(model_dir / "gmm.joblib")
 
@@ -262,7 +269,7 @@ def train_and_calibrate_target_domain(
         "calibration_samples": len(cal_lines),
         "gmm_config": {
             "n_components": 5,
-            "pca_components": 16,
+            "pca_components": None,
             "input_dim": input_dim,
             "random_state": seed,
         },
@@ -290,7 +297,7 @@ def run_threshold_and_fusion_study(
     vec = LogVectorizer(use_sentence_transformers=False, vector_dim=input_dim)
     fit_lines = [r["raw_text"] for r in splits["fit_normal"]]
     fit_embs = np.asarray([vec.encode_text(parse_log_line(ln)["template"]) for ln in fit_lines], dtype=np.float64)
-    gmm = GMMDetector(n_components=5, pca_components=16, reg_covar=1e-5, random_state=seed).fit(fit_embs)
+    gmm = GMMDetector(n_components=5, pca_components=None, reg_covar=1e-3, random_state=seed).fit(fit_embs)
     oov = OOVDetector().fit(fit_lines)
 
     cal_lines = [r["raw_text"] for r in splits["cal_normal"]]

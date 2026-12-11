@@ -37,6 +37,7 @@ import src.detection.monitoring_pipeline as _mp_mod
 if (
     not hasattr(_mp_mod, "process_log_file_in_batches")
     or not hasattr(_mp_mod, "save_uploaded_log_file")
+    or not hasattr(_mp_mod, "evaluate_predictions_against_labels_csv")
     or "max_llm_calls" not in inspect.signature(_mp_mod.process_log_file_in_batches).parameters
 ):
     importlib.reload(_mp_mod)
@@ -44,6 +45,7 @@ if (
 from src.detection.monitoring_pipeline import (
     EndToEndMonitoringPipeline,
     IncrementalLogTailer,
+    evaluate_predictions_against_labels_csv,
     load_adaptation_history,
     load_persisted_incidents,
     process_log_file_in_batches,
@@ -432,9 +434,21 @@ with tab_observer:
             rate_pct = (summary["anomalies_detected"] / max(1, summary["processed_lines"])) * 100.0
             st.success(
                 f"File processing complete: **{summary['processed_lines']:,}** / **{summary['total_lines']:,}** lines processed "
-                f"in **{summary['elapsed_seconds']}s** | **Anomalies Detected:** {summary['anomalies_detected']:,} ({rate_pct:.2f}%) | "
+                f"in **{summary['elapsed_seconds']}s** | **Normal Events:** {summary['normal_events']:,} | "
+                f"**Anomalies Detected:** {summary['anomalies_detected']:,} ({rate_pct:.2f}%) | "
                 f"**Processing Errors:** {summary['processing_errors']}"
             )
+            st.session_state["last_file_eval"] = {
+                "processed_lines": summary["processed_lines"],
+                "normal_events": summary["normal_events"],
+                "anomalies_detected": summary["anomalies_detected"],
+                "first_drift_window": summary["first_drift_window"],
+                "first_drift_timestamp": summary["first_drift_timestamp"],
+                "gmm_scores": summary["gmm_scores"],
+                "oov_scores": summary["oov_scores"],
+                "hybrid_scores": summary["hybrid_scores"],
+                "predictions": summary["predictions"],
+            }
             if summary["first_anomaly"] is not None:
                 anomaly_detected = True
                 inc0 = summary["first_anomaly"]
@@ -596,6 +610,51 @@ with tab_observer:
                         st.code(act, language="bash")
         else:
             st.success("Monitoring session completed. All observed logs conform to normal operational baseline.")
+
+    if st.session_state.get("last_file_eval"):
+        fe = st.session_state["last_file_eval"]
+        st.markdown("---")
+        st.markdown("#### 📊 Detailed File Processing & Drift Evaluation")
+        ev1, ev2, ev3, ev4 = st.columns(4)
+        ev1.metric("Total Processed Lines", f"{fe['processed_lines']:,}")
+        ev2.metric("Normal Events", f"{fe['normal_events']:,}")
+        ev3.metric("Anomalies Detected", f"{fe['anomalies_detected']:,}")
+        drift_win_lbl = f"Window {fe['first_drift_window']}" if fe["first_drift_window"] is not None else "None"
+        ev4.metric("Drift Detection Window", drift_win_lbl, delta=str(fe["first_drift_timestamp"] or "No sustained drift")[:19], delta_color="off")
+
+        if fe["gmm_scores"] and fe["oov_scores"]:
+            g_arr = np.asarray(fe["gmm_scores"], dtype=float)
+            o_arr = np.asarray(fe["oov_scores"], dtype=float)
+            h_arr = np.asarray(fe["hybrid_scores"], dtype=float)
+            dist_df = pd.DataFrame(
+                [
+                    {"Signal": "GMM Score", "Min": round(float(g_arr.min()), 4), "Median": round(float(np.median(g_arr)), 4), "P95": round(float(np.percentile(g_arr, 95)), 4), "Max": round(float(g_arr.max()), 4)},
+                    {"Signal": "OOV Score", "Min": round(float(o_arr.min()), 4), "Median": round(float(np.median(o_arr)), 4), "P95": round(float(np.percentile(o_arr, 95)), 4), "Max": round(float(o_arr.max()), 4)},
+                    {"Signal": "Hybrid Score", "Min": round(float(h_arr.min()), 4), "Median": round(float(np.median(h_arr)), 4), "P95": round(float(np.percentile(h_arr, 95)), 4), "Max": round(float(h_arr.max()), 4)},
+                ]
+            )
+            st.dataframe(dist_df, use_container_width=True, hide_index=True)
+
+        labels_csv = st.file_uploader(
+            "Optional: Upload Ground-Truth Labels CSV for Post-Hoc Evaluation Only (never used as detector input)",
+            type=["csv"],
+            key="posthoc_labels_csv",
+        )
+        if labels_csv is not None:
+            try:
+                post = evaluate_predictions_against_labels_csv(
+                    fe["predictions"], fe["gmm_scores"], fe["oov_scores"], labels_csv.getvalue()
+                )
+                pm1, pm2, pm3, pm4 = st.columns(4)
+                pm1.metric("Strict Normal FPR", f"{post['normal_fpr']*100:.2f}%", delta=f"FP: {post['false_positives_normal']:,}", delta_color="off")
+                pm2.metric("Fault Detection Rate", f"{post['fault_detection_rate']*100:.2f}%", delta=f"{post['fault_tp']:,} / {post['fault_lines']:,}", delta_color="off")
+                pm3.metric("Evaluated Lines", f"{post['evaluated_lines']:,}")
+                pm4.metric("Non-Fault Flagged (incl. Benign Drift)", f"{post['false_positives_including_benign_drift']:,}")
+                if post["phase_breakdown"]:
+                    st.markdown("**Anomaly Rate by Dataset Phase:**")
+                    st.dataframe(pd.DataFrame(post["phase_breakdown"]), use_container_width=True, hide_index=True)
+            except Exception as exc:
+                st.error(f"Could not evaluate labels CSV: {exc}")
 
 # -------------------------------------------------------------------
 # TAB 2: DRIFT, ADAPTATION & PERSISTED INCIDENT OPERATIONS

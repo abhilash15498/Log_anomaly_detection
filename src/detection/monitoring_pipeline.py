@@ -553,6 +553,13 @@ def process_log_file_in_batches(
     first_anomaly: Optional[PersistedIncident] = None
     recent_logs: List[str] = []
     unseen_patterns: List[Dict[str, object]] = []
+    gmm_scores: List[float] = []
+    oov_scores: List[float] = []
+    hybrid_scores: List[float] = []
+    predictions: List[int] = []
+    first_drift_window: Optional[int] = None
+    first_drift_timestamp: Optional[str] = None
+    prev_sustained_count = sum(1 for w in pipeline.drift_monitor.history if w.sustained_drift)
 
     t0 = _time.perf_counter()
     try:
@@ -565,6 +572,10 @@ def process_log_file_in_batches(
                 records = pipeline.process_events(batch, metrics_list=metrics_batch)
                 processed_lines += len(records)
                 for rec in records:
+                    gmm_scores.append(rec.gmm_score)
+                    oov_scores.append(rec.oov_score)
+                    hybrid_scores.append(rec.combined_score)
+                    predictions.append(1 if rec.is_anomaly else 0)
                     if rec.is_anomaly:
                         anomalies_detected += 1
                         if first_anomaly is None:
@@ -580,6 +591,11 @@ def process_log_file_in_batches(
                                     "unseen_template": rec.unseen_template,
                                 }
                             )
+                if first_drift_window is None:
+                    sust_windows = [w for w in pipeline.drift_monitor.history if w.sustained_drift]
+                    if len(sust_windows) > prev_sustained_count:
+                        first_drift_window = sust_windows[prev_sustained_count].window_index
+                        first_drift_timestamp = records[-1].timestamp if records else None
                 recent_logs = batch[-8:]
                 if on_batch is not None:
                     on_batch(
@@ -610,4 +626,71 @@ def process_log_file_in_batches(
         "first_anomaly": first_anomaly,
         "recent_logs": recent_logs,
         "unseen_patterns": unseen_patterns,
+        "gmm_scores": gmm_scores,
+        "oov_scores": oov_scores,
+        "hybrid_scores": hybrid_scores,
+        "predictions": predictions,
+        "first_drift_window": first_drift_window,
+        "first_drift_timestamp": first_drift_timestamp,
+    }
+
+
+def evaluate_predictions_against_labels_csv(
+    predictions: Sequence[int],
+    gmm_scores: Sequence[float],
+    oov_scores: Sequence[float],
+    labels_csv_bytes: bytes,
+) -> Dict[str, object]:
+    """Post-hoc offline evaluation against a separate ground-truth CSV (never used as detector input)."""
+    import io
+    import pandas as pd
+
+    df = pd.read_csv(io.BytesIO(labels_csv_bytes))
+    n = min(len(df), len(predictions))
+    if n == 0:
+        raise ValueError("Empty ground-truth CSV or no predictions to evaluate")
+    df = df.iloc[:n].copy()
+    df["pred"] = list(predictions[:n])
+    df["gmm_score"] = list(gmm_scores[:n])
+    df["oov_score"] = list(oov_scores[:n])
+
+    label_col = "event_label" if "event_label" in df.columns else ("label" if "label" in df.columns else None)
+    if label_col is None:
+        raise ValueError("Ground-truth CSV must contain 'event_label' or 'label' column")
+
+    normal_labels = {"NORMAL", "BENIGN_DRIFT", "0", 0}
+    is_fault = ~df[label_col].isin(normal_labels)
+    is_strict_normal = df[label_col].isin({"NORMAL", "0", 0})
+
+    fp_strict_normal = int((df.loc[is_strict_normal, "pred"] == 1).sum())
+    fpr_strict_normal = float(fp_strict_normal / max(1, int(is_strict_normal.sum())))
+    fp_all_nonfault = int((df.loc[~is_fault, "pred"] == 1).sum())
+    fault_tp = int((df.loc[is_fault, "pred"] == 1).sum())
+    fault_total = int(is_fault.sum())
+    fault_detection_rate = float(fault_tp / max(1, fault_total))
+
+    phase_rows = []
+    if "drift_phase" in df.columns:
+        for ph, grp in df.groupby("drift_phase", sort=False):
+            phase_rows.append(
+                {
+                    "Phase": str(ph),
+                    "Lines": int(len(grp)),
+                    "Anomalies Detected": int(grp["pred"].sum()),
+                    "Anomaly Rate (%)": round(float(grp["pred"].mean() * 100.0), 2),
+                    "Mean GMM": round(float(grp["gmm_score"].mean()), 4),
+                    "Mean OOV": round(float(grp["oov_score"].mean()), 4),
+                }
+            )
+
+    return {
+        "evaluated_lines": n,
+        "strict_normal_lines": int(is_strict_normal.sum()),
+        "false_positives_normal": fp_strict_normal,
+        "normal_fpr": round(fpr_strict_normal, 4),
+        "false_positives_including_benign_drift": fp_all_nonfault,
+        "fault_lines": fault_total,
+        "fault_tp": fault_tp,
+        "fault_detection_rate": round(fault_detection_rate, 4),
+        "phase_breakdown": phase_rows,
     }

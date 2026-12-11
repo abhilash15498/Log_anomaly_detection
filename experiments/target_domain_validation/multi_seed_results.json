@@ -16,20 +16,20 @@
       "test_total": 600,
       "test_normal": 400,
       "test_anomalies": 200,
-      "threshold_used": 0.9173,
+      "threshold_used": 0.6975,
       "fusion_weights": {
-        "gmm": 0.1,
-        "oov": 0.9
+        "gmm": 0.5,
+        "oov": 0.5
       },
-      "precision": 0.905,
+      "precision": 0.8621,
       "recall": 1.0,
-      "f1": 0.9501,
+      "f1": 0.9259,
       "pr_auc": 1.0,
-      "normal_only_fpr": 0.0525,
-      "false_alerts_per_1000_normal": 52.5,
+      "normal_only_fpr": 0.08,
+      "false_alerts_per_1000_normal": 80.0,
       "confusion_matrix": {
-        "tn": 379,
-        "fp": 21,
+        "tn": 368,
+        "fp": 32,
         "fn": 0,
         "tp": 200
       },
@@ -47,8 +47,8 @@
       "false_drift_alarms_normal_baseline": 0,
       "first_sustained_drift_window": 9,
       "adaptation_accepted": 0,
-      "adaptation_rejected": 6,
-      "llm_calls_used": 0,
+      "adaptation_rejected": 12,
+      "llm_calls_used": 8,
       "seed": 42
     },
     {
@@ -62,66 +62,20 @@
       "test_total": 600,
       "test_normal": 400,
       "test_anomalies": 200,
-      "threshold_used": 0.884,
-      "fusion_weights": {
-        "gmm": 0.1,
-        "oov": 0.9
-      },
-      "precision": 0.8163,
-      "recall": 1.0,
-      "f1": 0.8989,
-      "pr_auc": 0.918,
-      "normal_only_fpr": 0.1125,
-      "false_alerts_per_1000_normal": 112.5,
-      "confusion_matrix": {
-        "tn": 355,
-        "fp": 45,
-        "fn": 0,
-        "tp": 200
-      },
-      "per_fault_recall": {
-        "fault_A": 1.0,
-        "fault_B": 1.0,
-        "fault_C": 1.0
-      },
-      "detection_latency_events": {
-        "fault_A": 0,
-        "fault_B": 0,
-        "fault_C": 0
-      },
-      "drift_windows_evaluated": 24,
-      "false_drift_alarms_normal_baseline": 3,
-      "first_sustained_drift_window": 4,
-      "adaptation_accepted": 0,
-      "adaptation_rejected": 11,
-      "llm_calls_used": 0,
-      "seed": 7
-    },
-    {
-      "dataset_counts": {
-        "fit_normal": 1200,
-        "cal_normal": 300,
-        "protected_normal": 200,
-        "val_selection": 300,
-        "test_stream": 600
-      },
-      "test_total": 600,
-      "test_normal": 400,
-      "test_anomalies": 200,
-      "threshold_used": 0.8608,
+      "threshold_used": 0.8125,
       "fusion_weights": {
         "gmm": 0.25,
         "oov": 0.75
       },
-      "precision": 0.885,
+      "precision": 0.8929,
       "recall": 1.0,
-      "f1": 0.939,
+      "f1": 0.9434,
       "pr_auc": 1.0,
-      "normal_only_fpr": 0.065,
-      "false_alerts_per_1000_normal": 65.0,
+      "normal_only_fpr": 0.06,
+      "false_alerts_per_1000_normal": 60.0,
       "confusion_matrix": {
-        "tn": 374,
-        "fp": 26,
+        "tn": 376,
+        "fp": 24,
         "fn": 0,
         "tp": 200
       },
@@ -139,35 +93,81 @@
       "false_drift_alarms_normal_baseline": 0,
       "first_sustained_drift_window": 9,
       "adaptation_accepted": 0,
-      "adaptation_rejected": 6,
-      "llm_calls_used": 0,
+      "adaptation_rejected": 5,
+      "llm_calls_used": 8,
+      "seed": 7
+    },
+    {
+      "dataset_counts": {
+        "fit_normal": 1200,
+        "cal_normal": 300,
+        "protected_normal": 200,
+        "val_selection": 300,
+        "test_stream": 600
+      },
+      "test_total": 600,
+      "test_normal": 400,
+      "test_anomalies": 200,
+      "threshold_used": 0.8817,
+      "fusion_weights": {
+        "gmm": 0.5,
+        "oov": 0.5
+      },
+      "precision": 0.9217,
+      "recall": 1.0,
+      "f1": 0.9592,
+      "pr_auc": 1.0,
+      "normal_only_fpr": 0.0425,
+      "false_alerts_per_1000_normal": 42.5,
+      "confusion_matrix": {
+        "tn": 383,
+        "fp": 17,
+        "fn": 0,
+        "tp": 200
+      },
+      "per_fault_recall": {
+        "fault_A": 1.0,
+        "fault_B": 1.0,
+        "fault_C": 1.0
+      },
+      "detection_latency_events": {
+        "fault_A": 0,
+        "fault_B": 0,
+        "fault_C": 0
+      },
+      "drift_windows_evaluated": 24,
+      "false_drift_alarms_normal_baseline": 0,
+      "first_sustained_drift_window": 8,
+      "adaptation_accepted": 0,
+      "adaptation_rejected": 10,
+      "llm_calls_used": 8,
       "seed": 13
     }
   ],
   "aggregate": {
     "precision": {
-      "mean": 0.8688,
-      "std": 0.038
+      "mean": 0.8922,
+      "std": 0.0243
     },
     "recall": {
       "mean": 1.0,
       "std": 0.0
     },
     "f1": {
-      "mean": 0.9293,
-      "std": 0.022
+      "mean": 0.9428,
+      "std": 0.0136
     },
     "pr_auc": {
-      "mean": 0.9727,
-      "std": 0.0387
+      "mean": 1.0,
+      "std": 0.0
     },
     "normal_only_fpr": {
-      "mean": 0.0767,
-      "std": 0.0258
+      "mean": 0.0608,
+      "std": 0.0153
     },
     "false_alerts_per_1000_normal": {
-      "mean": 76.6667,
-      "std": 25.8468
+      "mean": 60.8333,
+      "std": 15.3206
     },
     "fault_A_recall": {
       "mean": 1.0,

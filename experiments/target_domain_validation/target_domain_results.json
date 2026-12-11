@@ -9,20 +9,20 @@
   "test_total": 600,
   "test_normal": 400,
   "test_anomalies": 200,
-  "threshold_used": 0.9173,
+  "threshold_used": 0.6975,
   "fusion_weights": {
-    "gmm": 0.1,
-    "oov": 0.9
+    "gmm": 0.5,
+    "oov": 0.5
   },
-  "precision": 0.905,
+  "precision": 0.8621,
   "recall": 1.0,
-  "f1": 0.9501,
+  "f1": 0.9259,
   "pr_auc": 1.0,
-  "normal_only_fpr": 0.0525,
-  "false_alerts_per_1000_normal": 52.5,
+  "normal_only_fpr": 0.08,
+  "false_alerts_per_1000_normal": 80.0,
   "confusion_matrix": {
-    "tn": 379,
-    "fp": 21,
+    "tn": 368,
+    "fp": 32,
     "fn": 0,
     "tp": 200
   },
@@ -40,6 +40,6 @@
   "false_drift_alarms_normal_baseline": 0,
   "first_sustained_drift_window": 9,
   "adaptation_accepted": 0,
-  "adaptation_rejected": 6,
-  "llm_calls_used": 0
+  "adaptation_rejected": 12,
+  "llm_calls_used": 8
 }
