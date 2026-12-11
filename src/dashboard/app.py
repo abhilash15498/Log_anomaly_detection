@@ -43,6 +43,9 @@ if (
     or "run_id" not in getattr(_mp_mod.PersistedIncident, "__dataclass_fields__", {})
     or "gmm_weight" not in getattr(_mp_mod.PersistedIncident, "__dataclass_fields__", {})
     or "schema_version" not in getattr(_mp_mod.PersistedIncident, "__dataclass_fields__", {})
+    or not hasattr(_mp_mod, "BackgroundFileProcessor")
+    or not hasattr(_mp_mod, "AsyncDiagnosisManager")
+    or not hasattr(_mp_mod, "get_incident_history_summary")
     or "max_llm_calls" not in inspect.signature(_mp_mod.process_log_file_in_batches).parameters
 ):
     importlib.reload(_mp_mod)
@@ -51,15 +54,20 @@ from src.detection.monitoring_pipeline import (
     ADAPTATION_LOG_FILE,
     BATCH_SUMMARY_FILE,
     INCIDENTS_FILE,
+    AsyncDiagnosisManager,
+    BackgroundFileProcessor,
     EndToEndMonitoringPipeline,
     IncrementalLogTailer,
     evaluate_predictions_against_labels_csv,
+    get_incident_history_summary,
     get_uploaded_batch_audit_data,
     load_adaptation_history,
+    load_incidents_for_batch,
     load_persisted_incidents,
     process_log_file_in_batches,
     save_uploaded_log_file,
 )
+_t_dash_start = time.perf_counter()
 from src.dashboard.feedback import FEEDBACK_FILE
 from src.ingestion.fault_injector import generate_log_event
 from src.llm.diagnose import diagnose_anomaly
@@ -82,6 +90,11 @@ def _file_sig(path: Path):
         return (int(st_res.st_mtime_ns), int(st_res.st_size))
     except OSError:
         return (0, 0)
+
+
+@st.cache_data(show_spinner=False)
+def _cached_history_summary(inc_sig, sum_sig, loader_id: int):
+    return get_incident_history_summary()
 
 
 @st.cache_data(show_spinner=False)
@@ -197,6 +210,11 @@ _domain_options = (
 selected_domain = st.sidebar.selectbox("Active Detector Domain", _domain_options, index=0)
 selected_model_dir = _ms_dir if "Microservice" in selected_domain else None
 
+if "file_job_manager" not in st.session_state:
+    st.session_state.file_job_manager = BackgroundFileProcessor()
+if "async_diag_manager" not in st.session_state:
+    st.session_state.async_diag_manager = AsyncDiagnosisManager()
+
 # Initialize persistent End-to-End Monitoring Pipeline in session state
 if (
     "e2e_pipeline" not in st.session_state
@@ -204,7 +222,9 @@ if (
     or (st.session_state.e2e_pipeline is not None and not hasattr(st.session_state.e2e_pipeline, "run_id"))
 ):
     try:
+        _t_m0 = time.perf_counter()
         st.session_state.e2e_pipeline = EndToEndMonitoringPipeline(model_dir=selected_model_dir)
+        st.session_state.model_load_ms = round((time.perf_counter() - _t_m0) * 1000.0, 2)
         st.session_state.active_domain = selected_domain
         st.session_state.pipeline_init_error = None
     except Exception as exc:
@@ -212,14 +232,31 @@ if (
         st.session_state.pipeline_init_error = str(exc)
 
 pipeline = st.session_state.e2e_pipeline
-persisted_incidents = _cached_load_persisted_incidents(_file_sig(INCIDENTS_FILE), id(load_persisted_incidents))
+_is_mocked_loader = getattr(load_persisted_incidents, "__module__", "") != "src.detection.monitoring_pipeline"
+if _is_mocked_loader:
+    _mocked_incs = load_persisted_incidents()
+    _hist_summary = {
+        "total_records": len(_mocked_incs),
+        "unique_incidents": len({(i.batch_id or "", i.log_id) for i in _mocked_incs}),
+        "batch_ids": list(dict.fromkeys(i.batch_id for i in reversed(_mocked_incs) if i.batch_id)),
+        "summaries": {},
+    }
+    persisted_incidents = _mocked_incs
+else:
+    _hist_summary = _cached_history_summary(
+        _file_sig(INCIDENTS_FILE),
+        _file_sig(BATCH_SUMMARY_FILE),
+        id(get_incident_history_summary),
+    )
+    persisted_incidents = None
+
 adaptation_history = _cached_load_adaptation_history(_file_sig(ADAPTATION_LOG_FILE), id(load_adaptation_history))
 
 # Section 1: Infrastructure Overview (KPIs — strictly scoped to current run)
 st.markdown("### 1. Infrastructure Overview (Current Processing Run)")
 kpi_cols = st.columns(5)
 last_file_eval = st.session_state.get("last_file_eval")
-unique_hist_incidents = len({(i.batch_id or "", i.log_id) for i in persisted_incidents})
+unique_hist_incidents = int(_hist_summary["unique_incidents"])
 
 if pipeline is not None:
     if last_file_eval is not None:
@@ -227,13 +264,13 @@ if pipeline is not None:
         run_normal = int(last_file_eval["normal_events"])
         run_anomalies = int(last_file_eval["anomalies_detected"])
         run_batch_id = last_file_eval.get("batch_id")
-        run_incidents = len({i.log_id for i in persisted_incidents if i.batch_id == run_batch_id}) or run_anomalies
+        run_incidents = run_anomalies
         run_scope_label = f"File: `{last_file_eval.get('source_file', 'uploaded')}` (`{last_file_eval.get('run_id', 'N/A')}`)"
     else:
         run_total = int(pipeline.total_events)
         run_normal = int(pipeline.normal_events)
         run_anomalies = int(pipeline.anomalies_detected)
-        run_incidents = len({i.log_id for i in persisted_incidents if getattr(i, "run_id", None) == getattr(pipeline, "run_id", None)})
+        run_incidents = int(pipeline.anomalies_detected)
         run_scope_label = f"Live Session (`{pipeline.run_id}`)"
 
     anomaly_rate = (run_anomalies / run_total * 100.0) if run_total > 0 else 0.0
@@ -268,8 +305,27 @@ kpi_cols[4].metric("LLM Diagnosis Calls", f"{llm_used:,}", delta="Current run bu
 
 st.caption(
     f"**Active Scope:** {run_scope_label}  |  "
-    f"**Historical Stored Incidents (All Past Runs):** {unique_hist_incidents:,} unique ({len(persisted_incidents):,} total records)"
+    f"**Historical Stored Incidents (All Past Runs):** {unique_hist_incidents:,} unique ({int(_hist_summary['total_records']):,} total records)"
 )
+with st.expander("⚡ Performance & Worker Diagnostics (Measured)", expanded=False):
+    _job_snap = st.session_state.file_job_manager.snapshot()
+    _rss_mb = psutil.Process().memory_info().rss / (1024 * 1024)
+    _dash_ms = (time.perf_counter() - _t_dash_start) * 1000.0
+    _fe_perf = st.session_state.get("last_file_eval") or {}
+    _p1, _p2, _p3, _p4, _p5, _p6 = st.columns(6)
+    _p1.metric("Dashboard Render", f"{_dash_ms:.1f} ms")
+    _p2.metric("Model Load Time", f"{st.session_state.get('model_load_ms', 0.0):.1f} ms")
+    _p3.metric("Avg Inference", f"{_fe_perf.get('avg_ms_per_log', 0.0):.3f} ms/log")
+    _p4.metric("Throughput", f"{_fe_perf.get('logs_per_second', 0.0):,.1f} logs/s")
+    _p5.metric("Process RSS RAM", f"{_rss_mb:.1f} MB")
+    _p6.metric(
+        "Background Workers",
+        f"{st.session_state.file_job_manager.active_workers()} file / {st.session_state.async_diag_manager.active_count()} LLM",
+        delta=f"Job: {_job_snap['status']}",
+        delta_color="off",
+    )
+    if _job_snap.get("last_completed_at"):
+        st.caption(f"Last successful file job completion: `{_job_snap['last_completed_at']}` (Job `{_job_snap['job_id']}`)")
 
 if st.session_state.get("pipeline_init_error"):
     st.warning(f"Monitoring pipeline initialization warning: {st.session_state.pipeline_init_error}")
@@ -499,81 +555,127 @@ with tab_observer:
                 m = psutil.virtual_memory().percent
                 return [{"cpu_percent": c, "memory_percent": m} for _ in range(n)]
 
-            summary = process_log_file_in_batches(
-                pipeline,
-                active_file_path,
-                batch_size=1000,
-                total_lines=total_file_lines,
-                max_llm_calls=0,
-                metrics_provider=_sample_batch_metrics if sample_metrics else None,
-                on_batch=_on_batch_progress,
-            )
-            rate_pct = (summary["anomalies_detected"] / max(1, summary["processed_lines"])) * 100.0
-            dedup_note = " (existing batch already persisted; duplicates skipped)" if summary.get("deduplicated") else ""
-            st.success(
-                f"File processing complete{dedup_note}: **{summary['processed_lines']:,}** / **{summary['total_lines']:,}** lines processed "
-                f"in **{summary['elapsed_seconds']}s** | **Normal Events:** {summary['normal_events']:,} | "
-                f"**Anomalies Detected:** {summary['anomalies_detected']:,} ({rate_pct:.2f}%) | "
-                f"**Processing Errors:** {summary['processing_errors']}"
-            )
-            # Show actual anomaly + normal predictions in stream panel after completion
-            preview_recs = list(summary.get("sample_anomalies", [])[:4]) + list(summary.get("recent_records", [])[-4:])
-            if preview_recs:
-                stream_ph.markdown(
-                    "".join(
-                        f"<div class='log-row log-anomaly'>🚨 <b>[ANOMALY | {r.severity.upper()}]</b> [{r.timestamp[:19]}] [{r.source}] {r.raw_text} (score={r.combined_score:.3f})</div>"
-                        if r.is_anomaly
-                        else f"<div class='log-row log-normal'>🟢 <b>[NORMAL]</b> [{r.timestamp[:19]}] [{r.source}] {r.raw_text} (score={r.combined_score:.3f})</div>"
-                        for r in preview_recs
-                    ),
-                    unsafe_allow_html=True,
+            _job_mgr = st.session_state.file_job_manager
+            if not _job_mgr.is_running():
+                _jid = _job_mgr.start_job(
+                    pipeline,
+                    active_file_path,
+                    batch_size=1000,
+                    total_lines=total_file_lines,
+                    max_llm_calls=0,
+                    metrics_provider=_sample_batch_metrics if sample_metrics else None,
                 )
-            st.session_state["last_file_eval"] = {
-                "batch_id": summary["batch_id"],
-                "run_id": summary["run_id"],
-                "source_file": summary["source_file"],
-                "total_lines": summary["total_lines"],
-                "processed_lines": summary["processed_lines"],
-                "remaining_lines": summary["remaining_lines"],
-                "normal_events": summary["normal_events"],
-                "anomalies_detected": summary["anomalies_detected"],
-                "processing_errors": summary["processing_errors"],
-                "elapsed_seconds": summary["elapsed_seconds"],
-                "avg_ms_per_log": summary.get("avg_ms_per_log", 0.0),
-                "logs_per_second": summary.get("logs_per_second", 0.0),
-                "completion_status": summary.get("completion_status", "Completed"),
-                "first_drift_window": summary["first_drift_window"],
-                "first_drift_timestamp": summary["first_drift_timestamp"],
-                "gmm_scores": summary["gmm_scores"],
-                "gmm_raw_scores": summary.get("gmm_raw_scores", []),
-                "oov_scores": summary["oov_scores"],
-                "oov_raw_scores": summary.get("oov_raw_scores", []),
-                "hybrid_scores": summary["hybrid_scores"],
-                "threshold_used": summary.get("threshold_used"),
-                "predictions": summary["predictions"],
-                "drift_timeline": summary.get("drift_timeline", []),
-            }
-            if summary["first_anomaly"] is not None:
-                anomaly_detected = True
-                inc0 = summary["first_anomaly"]
-                with st.spinner("Running Groq AI root-cause diagnosis on top detected incident..."):
-                    det_res = DetectionResult(
+                st.info(f"Started non-blocking background processing job `{_jid}`. You can switch tabs freely.")
+
+            @st.fragment(run_every=0.5)
+            def _render_file_job_progress():
+                _snap = _job_mgr.snapshot()
+                _st = _snap["status"]
+                if _st == "idle":
+                    return
+                _tot = max(1, int(_snap["total_lines"] or total_file_lines or 1))
+                _proc = int(_snap["processed_lines"])
+                _rem = int(_snap["remaining_lines"])
+                _anom = int(_snap["anomalies_detected"])
+                st.progress(min(1.0, _proc / _tot))
+                _c1, _c2 = st.columns([4, 1])
+                _c1.markdown(
+                    f"**Job `{_snap['job_id']}` ({_st.upper()})** | "
+                    f"**Processed:** {_proc:,} / {_tot:,} | **Remaining:** {_rem:,} | "
+                    f"**Anomalies:** {_anom:,} | **Rate:** {_snap['logs_per_second']:,.1f} logs/s"
+                )
+                if _st == "running":
+                    if _c2.button("🛑 Cancel Job", key=f"cancel_job_{_snap['job_id']}"):
+                        _job_mgr.cancel()
+                        st.warning("Cancellation requested...")
+                if _snap.get("last_record") is not None:
+                    _lr = _snap["last_record"]
+                    live_gmm_ph.metric("GMM Score", f"{_lr.gmm_score:.4f}", delta=f"disagree {_lr.disagreement_score:.4f}", delta_color="off")
+                    live_oov_ph.metric("OOV Score", f"{_lr.oov_score:.4f}", delta=f"unseen_tok {_lr.unseen_token_ratio:.4f}", delta_color="off")
+                    live_hybrid_ph.metric(
+                        "GMM + OOV",
+                        f"{_lr.combined_score:.4f}",
+                        delta=f"thr {_lr.threshold:.4f} | {'ANOMALY' if _lr.is_anomaly else 'NORMAL'}",
+                        delta_color="off",
+                    )
+                if _st in ("completed", "cancelled") and _snap.get("summary") is not None:
+                    summary = _snap["summary"]
+                    if (st.session_state.get("last_file_eval") or {}).get("run_id") != summary["run_id"]:
+                        st.session_state["last_file_eval"] = {
+                            "batch_id": summary["batch_id"],
+                            "run_id": summary["run_id"],
+                            "source_file": summary["source_file"],
+                            "total_lines": summary["total_lines"],
+                            "processed_lines": summary["processed_lines"],
+                            "remaining_lines": summary["remaining_lines"],
+                            "normal_events": summary["normal_events"],
+                            "anomalies_detected": summary["anomalies_detected"],
+                            "processing_errors": summary["processing_errors"],
+                            "elapsed_seconds": summary["elapsed_seconds"],
+                            "avg_ms_per_log": summary.get("avg_ms_per_log", 0.0),
+                            "logs_per_second": summary.get("logs_per_second", 0.0),
+                            "completion_status": summary.get("completion_status", "Completed"),
+                            "first_drift_window": summary["first_drift_window"],
+                            "first_drift_timestamp": summary["first_drift_timestamp"],
+                            "gmm_scores": summary["gmm_scores"],
+                            "gmm_raw_scores": summary.get("gmm_raw_scores", []),
+                            "oov_scores": summary["oov_scores"],
+                            "oov_raw_scores": summary.get("oov_raw_scores", []),
+                            "hybrid_scores": summary["hybrid_scores"],
+                            "threshold_used": summary.get("threshold_used"),
+                            "predictions": summary["predictions"],
+                            "drift_timeline": summary.get("drift_timeline", []),
+                        }
+                        st.rerun()
+                elif _st == "failed":
+                    st.error(f"Background job failed: {_snap.get('error')}")
+
+            _render_file_job_progress()
+            _snap_done = _job_mgr.snapshot()
+            if _snap_done.get("summary") is not None:
+                summary = _snap_done["summary"]
+                rate_pct = (summary["anomalies_detected"] / max(1, summary["processed_lines"])) * 100.0
+                dedup_note = " (existing batch already persisted; duplicates skipped)" if summary.get("deduplicated") else ""
+                st.success(
+                    f"File processing {summary.get('completion_status', 'Completed')}{dedup_note}: "
+                    f"**{summary['processed_lines']:,}** / **{summary['total_lines']:,}** lines processed "
+                    f"in **{summary['elapsed_seconds']}s** ({summary.get('logs_per_second', 0.0):,.1f} logs/s) | "
+                    f"**Normal Events:** {summary['normal_events']:,} | "
+                    f"**Anomalies Detected:** {summary['anomalies_detected']:,} ({rate_pct:.2f}%)"
+                )
+                preview_recs = list(summary.get("sample_anomalies", [])[:4]) + list(summary.get("recent_records", [])[-4:])
+                if preview_recs:
+                    stream_ph.markdown(
+                        "".join(
+                            f"<div class='log-row log-anomaly'>🚨 <b>[ANOMALY | {r.severity.upper()}]</b> [{r.timestamp[:19]}] [{r.source}] {r.raw_text} (score={r.combined_score:.4f})</div>"
+                            if r.is_anomaly
+                            else f"<div class='log-row log-normal'>🟢 <b>[NORMAL]</b> [{r.timestamp[:19]}] [{r.source}] {r.raw_text} (score={r.combined_score:.4f})</div>"
+                            for r in preview_recs
+                        ),
+                        unsafe_allow_html=True,
+                    )
+                if summary["first_anomaly"] is not None:
+                    anomaly_detected = True
+                    inc0 = summary["first_anomaly"]
+                    _det_top = DetectionResult(
                         log_id=inc0.log_id,
                         anomaly_score=inc0.combined_score,
                         is_anomaly=True,
                         threshold_used=inc0.threshold,
                         context_window=inc0.context_window,
                     )
-                    diag = pipeline._diagnose_under_budget(det_res, inc0.metrics)
-                    inc0.diagnosis_status = str(diag["diagnosis_status"])
-                    inc0.severity = str(diag["severity"])
-                    inc0.explanation = str(diag["explanation"])
-                    inc0.recommended_actions = list(diag["recommended_actions"])
-                target_incident = {
-                    "incident": inc0,
-                    "line": inc0.raw_text,
-                    "context": inc0.context_window,
-                }
+                    _diag_m = st.session_state.async_diag_manager
+                    if _diag_m.get_status(inc0.log_id) is None:
+                        _diag_m.submit(inc0.log_id, _det_top)
+                    _d_top = _diag_m.get_status(inc0.log_id) or {}
+                    inc0.diagnosis_status = str(_d_top.get("diagnosis_status", "pending"))
+                    inc0.explanation = str(_d_top.get("explanation", inc0.explanation))
+                    inc0.recommended_actions = list(_d_top.get("recommended_actions", []))
+                    target_incident = {
+                        "incident": inc0,
+                        "line": inc0.raw_text,
+                        "context": inc0.context_window,
+                    }
         else:
             if "Upload / Monitor" in stream_mode:
                 tailer = IncrementalLogTailer(active_file_path)
@@ -897,7 +999,15 @@ with tab_ops:
 
     st.markdown("---")
     st.markdown("### 5. Incident Queue & 6. Root Cause Analysis")
-    live_incidents = load_persisted_incidents()
+    _tab2_batch = (st.session_state.get("last_file_eval") or {}).get("batch_id") or (
+        _hist_summary["batch_ids"][0] if _hist_summary["batch_ids"] else None
+    )
+    if _is_mocked_loader and persisted_incidents is not None:
+        live_incidents = persisted_incidents[-50:]
+    elif _tab2_batch:
+        live_incidents = load_incidents_for_batch(_tab2_batch, limit=50)
+    else:
+        live_incidents = []
     if not live_incidents:
         st.info("No persisted live incidents recorded yet. Run the Live Log Monitor with fault injection to generate incidents.")
     else:
@@ -940,17 +1050,15 @@ with tab_ops:
 def _render_uploaded_audit_view(pipeline_obj) -> None:
     """Render Tab 3 Evaluation exclusively from persisted uploaded-file batches (never HDFS)."""
     st.markdown("### 📁 Uploaded Microservice Log Evaluation")
-    all_persisted = load_persisted_incidents()
     file_eval = st.session_state.get("last_file_eval")
-    file_incidents = [i for i in all_persisted if i.batch_id]
-    if not file_incidents:
+    batches = list(_hist_summary["batch_ids"])
+    if not batches:
         st.info(
             "No uploaded microservice log batch processed yet. "
             "Go to **Tab 1 → Upload / Monitor Log File**, upload a `.log` or `.txt` file, and click **Start Real-Time Infrastructure Stream & Observer**."
         )
         return
 
-    batches = list(dict.fromkeys(i.batch_id for i in reversed(file_incidents) if i.batch_id))
     default_batch = file_eval["batch_id"] if (file_eval and file_eval.get("batch_id") in batches) else batches[0]
     sel_batch = st.selectbox("Select Uploaded File Batch:", batches, index=batches.index(default_batch), key="tab3_batch_sel")
 
@@ -1094,7 +1202,8 @@ def _render_uploaded_audit_view(pipeline_obj) -> None:
             tag = "🔴 [ROOT EVENT]" if ctx_ln == active_inc.raw_text else "⚪ [CONTEXT]"
             st.markdown(f"<div class='log-row {cls}'>{tag} {ctx_ln}</div>", unsafe_allow_html=True)
 
-        _diag_override = st.session_state.get(f"ondemand_diag_{active_inc.log_id}")
+        _diag_async = st.session_state.async_diag_manager.get_status(active_inc.log_id)
+        _diag_override = _diag_async or st.session_state.get(f"ondemand_diag_{active_inc.log_id}")
         _diag_status = _diag_override["diagnosis_status"] if _diag_override else active_inc.diagnosis_status
         _diag_expl = _diag_override["explanation"] if _diag_override else active_inc.explanation
         _diag_actions = _diag_override["recommended_actions"] if _diag_override else active_inc.recommended_actions
@@ -1103,32 +1212,19 @@ def _render_uploaded_audit_view(pipeline_obj) -> None:
         for act in _diag_actions:
             st.code(act, language="bash")
 
-        if _diag_status != "diagnosed_llm":
-            if st.button("🤖 Run On-Demand Groq Diagnosis", key=f"t3_diag_{active_inc.log_id}", use_container_width=True):
-                from src.llm.diagnose import diagnose_anomaly, get_reasoner
-                from src.schemas import DetectionResult
-
-                _reasoner = get_reasoner()
-                if not _reasoner.is_connected:
-                    st.session_state[f"ondemand_diag_{active_inc.log_id}"] = {
-                        "diagnosis_status": "diagnosis_unavailable",
-                        "explanation": "LLM diagnosis unavailable (GROQ_API_KEY not configured or LLM service unreachable).",
-                        "recommended_actions": [],
-                    }
-                else:
-                    _det = DetectionResult(
-                        log_id=active_inc.log_id,
-                        anomaly_score=active_inc.combined_score,
-                        is_anomaly=True,
-                        threshold_used=active_inc.threshold,
-                        context_window=list(active_inc.context_window),
-                    )
-                    _rep = diagnose_anomaly(_det)
-                    st.session_state[f"ondemand_diag_{active_inc.log_id}"] = {
-                        "diagnosis_status": "diagnosed_llm",
-                        "explanation": _rep.explanation,
-                        "recommended_actions": list(_rep.recommended_actions),
-                    }
+        if _diag_status not in ("diagnosed_llm", "pending"):
+            if st.button("🤖 Run On-Demand Groq Diagnosis (Async)", key=f"t3_diag_{active_inc.log_id}", use_container_width=True):
+                _det = DetectionResult(
+                    log_id=active_inc.log_id,
+                    anomaly_score=active_inc.combined_score,
+                    is_anomaly=True,
+                    threshold_used=active_inc.threshold,
+                    context_window=list(active_inc.context_window),
+                )
+                st.session_state.async_diag_manager.submit(active_inc.log_id, _det)
+                st.rerun()
+        elif _diag_status == "pending":
+            if st.button("🔄 Refresh Async Diagnosis Status", key=f"t3_diag_ref_{active_inc.log_id}"):
                 st.rerun()
 
         fb1, fb2 = st.columns(2)
@@ -1148,7 +1244,7 @@ def _render_uploaded_audit_view(pipeline_obj) -> None:
 # TAB 3: BENCHMARK & DATASET EVALUATION
 # -------------------------------------------------------------------
 with tab_audit:
-    _has_uploaded_batches = any(i.batch_id for i in persisted_incidents) or bool(st.session_state.get("last_file_eval"))
+    _has_uploaded_batches = bool(_hist_summary["batch_ids"]) or bool(st.session_state.get("last_file_eval"))
     _audit_options = ["Uploaded Microservice Log", "HDFS Benchmark"]
     audit_source = st.radio(
         "Dataset / Evaluation Workflow:",

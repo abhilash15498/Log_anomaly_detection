@@ -3,7 +3,9 @@
 import json
 import logging
 import re
+import threading
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -24,6 +26,7 @@ from src.preprocessing.vectorizer import LogVectorizer
 from src.schemas import DetectionResult
 
 logger = logging.getLogger(__name__)
+_PERSISTENCE_LOCK = threading.Lock()
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 INCIDENTS_FILE = PROJECT_ROOT / "data" / "processed" / "incidents.jsonl"
@@ -158,19 +161,92 @@ def load_persisted_incidents(path: Path = INCIDENTS_FILE) -> List[PersistedIncid
     return out
 
 
+def load_incidents_for_batch(
+    batch_id: str,
+    path: Path = INCIDENTS_FILE,
+    limit: Optional[int] = None,
+) -> List[PersistedIncident]:
+    """Stream incidents.jsonl and return only unique records matching batch_id."""
+    if not path.is_file() or not batch_id:
+        return []
+    needle = f'"{batch_id}"'
+    seen_ids = set()
+    out: List[PersistedIncident] = []
+    with open(path, "r", encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            if needle not in line:
+                continue
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                data = json.loads(line)
+                if data.get("batch_id") != batch_id:
+                    continue
+                lid = str(data.get("log_id", ""))
+                if lid in seen_ids:
+                    continue
+                seen_ids.add(lid)
+                out.append(PersistedIncident(**data))
+                if limit is not None and len(out) >= limit:
+                    break
+            except Exception as exc:
+                logger.warning("Skipping malformed incident record: %s", exc)
+    return out
+
+
+def get_incident_history_summary(
+    path: Path = INCIDENTS_FILE,
+    summaries_path: Optional[Path] = None,
+) -> Dict[str, object]:
+    """Compute lightweight historical incident counts and batch IDs without full dataclass hydration."""
+    sum_path = summaries_path or (path.parent / BATCH_SUMMARY_FILE.name)
+    summaries = load_batch_summaries(sum_path)
+    ordered_batches = list(reversed(list(summaries.keys())))
+    seen_batches = set(ordered_batches)
+
+    total_records = 0
+    unique_pairs = set()
+    if path.is_file():
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                s = line.strip()
+                if not s:
+                    continue
+                total_records += 1
+                try:
+                    d = json.loads(s)
+                    bid = d.get("batch_id") or ""
+                    lid = d.get("log_id") or ""
+                    unique_pairs.add((bid, lid))
+                    if bid and bid not in seen_batches:
+                        seen_batches.add(bid)
+                        ordered_batches.append(bid)
+                except Exception:
+                    continue
+    return {
+        "total_records": total_records,
+        "unique_incidents": len(unique_pairs),
+        "batch_ids": ordered_batches,
+        "summaries": summaries,
+    }
+
+
 def append_persisted_incident(incident: PersistedIncident, path: Path = INCIDENTS_FILE) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "a", encoding="utf-8") as f:
-        f.write(json.dumps(asdict(incident)) + "\n")
+    with _PERSISTENCE_LOCK:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(asdict(incident)) + "\n")
 
 
 def append_persisted_incidents_batch(incidents: Sequence[PersistedIncident], path: Path = INCIDENTS_FILE) -> None:
     if not incidents:
         return
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "a", encoding="utf-8") as f:
-        for inc in incidents:
-            f.write(json.dumps(asdict(inc)) + "\n")
+    with _PERSISTENCE_LOCK:
+        with open(path, "a", encoding="utf-8") as f:
+            for inc in incidents:
+                f.write(json.dumps(asdict(inc)) + "\n")
 
 
 def load_adaptation_history(path: Path = ADAPTATION_LOG_FILE) -> List[Dict[str, object]]:
@@ -195,8 +271,9 @@ def append_adaptation_history(outcome: AdaptationOutcome, path: Path = ADAPTATIO
         "timestamp": datetime.now(timezone.utc).isoformat(),
         **asdict(outcome),
     }
-    with open(path, "a", encoding="utf-8") as f:
-        f.write(json.dumps(payload) + "\n")
+    with _PERSISTENCE_LOCK:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(payload) + "\n")
 
 
 class EndToEndMonitoringPipeline:
@@ -622,6 +699,7 @@ def process_log_file_in_batches(
     max_llm_calls: Optional[int] = 3,
     metrics_provider=None,
     on_batch=None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> Dict[str, object]:
     """Read an entire log file from byte 0 in chronological batches and run EndToEndMonitoringPipeline."""
     import time as _time
@@ -643,10 +721,11 @@ def process_log_file_in_batches(
     source_file = path.name
     file_hash = _hashlib.sha256(path.read_bytes()).hexdigest()[:12]
     batch_id = f"{source_file}:{file_hash}"
-    existing_batches = {
-        inc.batch_id for inc in load_persisted_incidents(pipeline.incidents_path) if inc.batch_id
-    }
-    already_persisted = batch_id in existing_batches
+    sum_path = pipeline.incidents_path.parent / BATCH_SUMMARY_FILE.name
+    summaries = load_batch_summaries(sum_path)
+    already_persisted = (batch_id in summaries) or bool(
+        load_incidents_for_batch(batch_id, pipeline.incidents_path, limit=1)
+    )
 
     run_id = f"run_{uuid.uuid4().hex[:8]}"
     prev_run_id = pipeline.run_id
@@ -676,9 +755,13 @@ def process_log_file_in_batches(
     prev_hist_len = len(pipeline.drift_monitor.history)
     prev_sustained_count = sum(1 for w in pipeline.drift_monitor.history if w.sustained_drift)
 
+    cancelled = False
     t0 = _time.perf_counter()
     try:
         while True:
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                break
             batch = tailer.read_batch(max_lines=batch_size)
             if not batch:
                 break
@@ -797,7 +880,8 @@ def process_log_file_in_batches(
         "elapsed_seconds": round(elapsed, 3),
         "avg_ms_per_log": round((elapsed * 1000.0 / processed_lines), 3) if processed_lines > 0 else 0.0,
         "logs_per_second": round((processed_lines / elapsed), 1) if elapsed > 0 else 0.0,
-        "completion_status": "Completed" if processing_errors == 0 else f"Completed with {processing_errors} error(s)",
+        "completion_status": "Cancelled" if cancelled else ("Completed" if processing_errors == 0 else f"Completed with {processing_errors} error(s)"),
+        "cancelled": cancelled,
         "first_anomaly": first_anomaly,
         "recent_logs": recent_logs,
         "recent_records": recent_records,
@@ -879,8 +963,9 @@ def evaluate_predictions_against_labels_csv(
 
 def save_batch_summary(summary: Dict[str, object], path: Path = BATCH_SUMMARY_FILE) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "a", encoding="utf-8") as f:
-        f.write(json.dumps(summary) + "\n")
+    with _PERSISTENCE_LOCK:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(summary) + "\n")
 
 
 def load_batch_summaries(path: Path = BATCH_SUMMARY_FILE) -> Dict[str, Dict[str, object]]:
@@ -911,13 +996,8 @@ def get_uploaded_batch_audit_data(
     feedback_path: Optional[Path] = None,
 ) -> Dict[str, object]:
     """Return strictly batch-scoped incidents, metrics, unseen templates, and admin feedback."""
-    all_persisted = load_persisted_incidents(incidents_path)
-    seen_ids = set()
-    batch_incidents: List[PersistedIncident] = []
-    for inc in all_persisted:
-        if inc.batch_id == batch_id and inc.log_id not in seen_ids:
-            seen_ids.add(inc.log_id)
-            batch_incidents.append(inc)
+    batch_incidents = load_incidents_for_batch(batch_id, incidents_path)
+    seen_ids = {inc.log_id for inc in batch_incidents}
 
     batch_incidents.sort(key=lambda i: i.combined_score, reverse=True)
     sum_path = summaries_path or (incidents_path.parent / BATCH_SUMMARY_FILE.name)
@@ -961,3 +1041,230 @@ def get_uploaded_batch_audit_data(
         "admin_dismissed": dismissed_cnt,
         "admin_total": len(batch_fb),
     }
+
+
+class BackgroundFileProcessor:
+    """Thread-safe single-worker background log file processor for non-blocking Streamlit UI."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._thread: Optional[threading.Thread] = None
+        self._cancel_event: Optional[threading.Event] = None
+        self._state: Dict[str, object] = {
+            "job_id": None,
+            "status": "idle",  # idle | running | completed | cancelled | failed
+            "file_path": None,
+            "processed_lines": 0,
+            "total_lines": 0,
+            "remaining_lines": 0,
+            "normal_events": 0,
+            "anomalies_detected": 0,
+            "processing_errors": 0,
+            "elapsed_seconds": 0.0,
+            "logs_per_second": 0.0,
+            "last_record": None,
+            "recent_records": [],
+            "summary": None,
+            "error": None,
+            "last_completed_at": None,
+        }
+
+    def is_running(self) -> bool:
+        with self._lock:
+            return self._state["status"] == "running" and self._thread is not None and self._thread.is_alive()
+
+    def active_workers(self) -> int:
+        return 1 if self.is_running() else 0
+
+    def snapshot(self) -> Dict[str, object]:
+        with self._lock:
+            return dict(self._state)
+
+    def start_job(
+        self,
+        pipeline: EndToEndMonitoringPipeline,
+        file_path: Path,
+        *,
+        batch_size: int = 1000,
+        total_lines: Optional[int] = None,
+        max_llm_calls: Optional[int] = 0,
+        metrics_provider=None,
+    ) -> str:
+        """Start a background file job if none is running; returns existing job_id if already running."""
+        import time as _time
+
+        with self._lock:
+            if self._state["status"] == "running" and self._thread is not None and self._thread.is_alive():
+                return str(self._state["job_id"])
+
+            job_id = f"job_{uuid.uuid4().hex[:8]}"
+            cancel_ev = threading.Event()
+            self._cancel_event = cancel_ev
+            t_start = _time.perf_counter()
+            self._state.update(
+                {
+                    "job_id": job_id,
+                    "status": "running",
+                    "file_path": str(file_path),
+                    "processed_lines": 0,
+                    "total_lines": int(total_lines or 0),
+                    "remaining_lines": int(total_lines or 0),
+                    "normal_events": 0,
+                    "anomalies_detected": 0,
+                    "processing_errors": 0,
+                    "elapsed_seconds": 0.0,
+                    "logs_per_second": 0.0,
+                    "last_record": None,
+                    "recent_records": [],
+                    "summary": None,
+                    "error": None,
+                }
+            )
+
+        def _on_batch(
+            *,
+            processed_lines: int,
+            total_lines: int,
+            remaining_lines: int,
+            anomalies_detected: int,
+            last_record,
+            recent_logs,
+            recent_records,
+            unseen_patterns,
+        ) -> None:
+            elapsed_now = max(1e-6, _time.perf_counter() - t_start)
+            with self._lock:
+                self._state.update(
+                    {
+                        "processed_lines": processed_lines,
+                        "total_lines": total_lines,
+                        "remaining_lines": remaining_lines,
+                        "normal_events": max(0, processed_lines - anomalies_detected),
+                        "anomalies_detected": anomalies_detected,
+                        "elapsed_seconds": round(elapsed_now, 3),
+                        "logs_per_second": round(processed_lines / elapsed_now, 1),
+                        "last_record": last_record,
+                        "recent_records": list(recent_records[-8:]),
+                    }
+                )
+
+        def _worker() -> None:
+            try:
+                summary = process_log_file_in_batches(
+                    pipeline,
+                    file_path,
+                    batch_size=batch_size,
+                    total_lines=total_lines,
+                    max_llm_calls=max_llm_calls,
+                    metrics_provider=metrics_provider,
+                    on_batch=_on_batch,
+                    cancel_event=cancel_ev,
+                )
+                with self._lock:
+                    self._state.update(
+                        {
+                            "status": "cancelled" if summary.get("cancelled") else "completed",
+                            "processed_lines": summary["processed_lines"],
+                            "total_lines": summary["total_lines"],
+                            "remaining_lines": summary["remaining_lines"],
+                            "normal_events": summary["normal_events"],
+                            "anomalies_detected": summary["anomalies_detected"],
+                            "processing_errors": summary["processing_errors"],
+                            "elapsed_seconds": summary["elapsed_seconds"],
+                            "logs_per_second": summary["logs_per_second"],
+                            "summary": summary,
+                            "last_completed_at": datetime.now(timezone.utc).isoformat(),
+                        }
+                    )
+            except Exception as exc:
+                logger.error("Background file job %s failed: %s", job_id, exc)
+                with self._lock:
+                    self._state["status"] = "failed"
+                    self._state["error"] = str(exc)
+
+        th = threading.Thread(target=_worker, name=f"log-proc-{job_id}", daemon=True)
+        with self._lock:
+            self._thread = th
+        th.start()
+        return job_id
+
+    def cancel(self) -> None:
+        with self._lock:
+            if self._cancel_event is not None:
+                self._cancel_event.set()
+
+    def wait(self, timeout: Optional[float] = 10.0) -> bool:
+        th = self._thread
+        if th is not None:
+            th.join(timeout=timeout)
+            return not th.is_alive()
+        return True
+
+    def shutdown(self, timeout: float = 2.0) -> None:
+        self.cancel()
+        self.wait(timeout=timeout)
+
+
+class AsyncDiagnosisManager:
+    """Bounded non-blocking Groq diagnosis queue with timeout and budget awareness."""
+
+    def __init__(self, max_workers: int = 2, timeout_seconds: float = 10.0):
+        self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="groq-diag")
+        self._lock = threading.Lock()
+        self._timeout = float(timeout_seconds)
+        self._tasks: Dict[str, Dict[str, object]] = {}
+
+    def submit(self, log_id: str, det_res: DetectionResult) -> str:
+        with self._lock:
+            existing = self._tasks.get(log_id)
+            if existing is not None and existing.get("diagnosis_status") in ("pending", "diagnosed_llm"):
+                return str(existing["diagnosis_status"])
+
+            reasoner = get_reasoner()
+            if not reasoner.is_connected:
+                self._tasks[log_id] = {
+                    "diagnosis_status": "diagnosis_unavailable",
+                    "explanation": "LLM diagnosis unavailable (GROQ_API_KEY not configured or LLM service unreachable).",
+                    "recommended_actions": [],
+                }
+                return "diagnosis_unavailable"
+
+            self._tasks[log_id] = {
+                "diagnosis_status": "pending",
+                "explanation": "Generating asynchronous Groq root-cause diagnosis...",
+                "recommended_actions": [],
+            }
+
+        def _run() -> None:
+            try:
+                fut = self._executor.submit(diagnose_anomaly, det_res)
+                rep = fut.result(timeout=self._timeout)
+                with self._lock:
+                    self._tasks[log_id] = {
+                        "diagnosis_status": "diagnosed_llm",
+                        "explanation": rep.explanation,
+                        "recommended_actions": list(rep.recommended_actions),
+                    }
+            except Exception as exc:
+                logger.warning("Async Groq diagnosis failed/timed out for %s: %s", log_id, exc)
+                with self._lock:
+                    self._tasks[log_id] = {
+                        "diagnosis_status": "diagnosis_unavailable",
+                        "explanation": f"LLM diagnosis unavailable ({exc}). Anomaly alert retained.",
+                        "recommended_actions": [],
+                    }
+
+        self._executor.submit(_run)
+        return "pending"
+
+    def get_status(self, log_id: str) -> Optional[Dict[str, object]]:
+        with self._lock:
+            entry = self._tasks.get(log_id)
+            return dict(entry) if entry is not None else None
+
+    def active_count(self) -> int:
+        with self._lock:
+            return sum(1 for v in self._tasks.values() if v.get("diagnosis_status") == "pending")
+
+    def shutdown(self, wait: bool = False) -> None:
+        self._executor.shutdown(wait=wait)
