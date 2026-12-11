@@ -1118,14 +1118,9 @@ def _render_uploaded_audit_view(pipeline_obj) -> None:
                 else:
                     _det = DetectionResult(
                         log_id=active_inc.log_id,
-                        timestamp=active_inc.timestamp,
-                        source=active_inc.source,
-                        raw_text=active_inc.raw_text,
                         anomaly_score=active_inc.combined_score,
-                        threshold=active_inc.threshold,
                         is_anomaly=True,
-                        gmm_score=active_inc.gmm_score,
-                        oov_score=active_inc.oov_score,
+                        threshold_used=active_inc.threshold,
                         context_window=list(active_inc.context_window),
                     )
                     _rep = diagnose_anomaly(_det)
