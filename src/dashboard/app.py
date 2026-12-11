@@ -41,6 +41,7 @@ if (
     or not hasattr(_mp_mod, "evaluate_predictions_against_labels_csv")
     or not hasattr(_mp_mod, "get_uploaded_batch_audit_data")
     or "run_id" not in getattr(_mp_mod.PersistedIncident, "__dataclass_fields__", {})
+    or "gmm_weight" not in getattr(_mp_mod.PersistedIncident, "__dataclass_fields__", {})
     or "max_llm_calls" not in inspect.signature(_mp_mod.process_log_file_in_batches).parameters
 ):
     importlib.reload(_mp_mod)
@@ -900,12 +901,16 @@ def _render_uploaded_audit_view(pipeline_obj) -> None:
         m4.metric("Disagreement |G - O|", f"{active_inc.disagreement_score:.4f}", delta=f"Severity: {active_inc.severity.upper()}", delta_color="off")
 
         _cfg_fw = (pipeline_obj.cfg.get("fusion_weights") if pipeline_obj is not None else None) or {"gmm": 0.5, "oov": 0.5}
-        _wg = active_inc.gmm_weight if active_inc.gmm_weight is not None else float(_cfg_fw.get("gmm", 0.5))
-        _wo = active_inc.oov_weight if active_inc.oov_weight is not None else float(_cfg_fw.get("oov", 0.5))
-        _raw_gmm_str = f"{active_inc.gmm_raw_score:.4f}" if active_inc.gmm_raw_score is not None else "N/A (legacy record)"
+        _inc_wg = getattr(active_inc, "gmm_weight", None)
+        _inc_wo = getattr(active_inc, "oov_weight", None)
+        _inc_gmm_raw = getattr(active_inc, "gmm_raw_score", None)
+        _inc_oov_raw = getattr(active_inc, "oov_raw_score", None)
+        _wg = _inc_wg if _inc_wg is not None else float(_cfg_fw.get("gmm", 0.5))
+        _wo = _inc_wo if _inc_wo is not None else float(_cfg_fw.get("oov", 0.5))
+        _raw_gmm_str = f"{_inc_gmm_raw:.4f}" if _inc_gmm_raw is not None else "N/A (legacy record)"
         _raw_oov_val = (
-            active_inc.oov_raw_score
-            if active_inc.oov_raw_score is not None
+            _inc_oov_raw
+            if _inc_oov_raw is not None
             else 0.5 * (active_inc.unseen_token_ratio + float(active_inc.unseen_template))
         )
         with st.expander("🔬 Scoring & Decision Diagnostics (Raw vs Calibrated)", expanded=True):
