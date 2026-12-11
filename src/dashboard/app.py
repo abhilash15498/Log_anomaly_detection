@@ -31,9 +31,14 @@ from src.detection.infer import (
     score_batch_gmm_oov,
 )
 import importlib
+import inspect
 import src.detection.monitoring_pipeline as _mp_mod
 
-if not hasattr(_mp_mod, "process_log_file_in_batches") or not hasattr(_mp_mod, "save_uploaded_log_file"):
+if (
+    not hasattr(_mp_mod, "process_log_file_in_batches")
+    or not hasattr(_mp_mod, "save_uploaded_log_file")
+    or "max_llm_calls" not in inspect.signature(_mp_mod.process_log_file_in_batches).parameters
+):
     importlib.reload(_mp_mod)
 
 from src.detection.monitoring_pipeline import (
