@@ -30,6 +30,12 @@ from src.detection.infer import (
     load_models,
     score_batch_gmm_oov,
 )
+import importlib
+import src.detection.monitoring_pipeline as _mp_mod
+
+if not hasattr(_mp_mod, "process_log_file_in_batches") or not hasattr(_mp_mod, "save_uploaded_log_file"):
+    importlib.reload(_mp_mod)
+
 from src.detection.monitoring_pipeline import (
     EndToEndMonitoringPipeline,
     IncrementalLogTailer,
