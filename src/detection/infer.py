@@ -104,6 +104,46 @@ def _calibration_reference(cfg: dict, key: str, fallback_scores: np.ndarray) -> 
     return np.asarray(fallback_scores, dtype=np.float64)
 
 
+def tail_preserving_percentile(
+    scores: np.ndarray,
+    reference: np.ndarray,
+    *,
+    in_dist_cap: float = 0.95,
+    bounded_upper: Optional[float] = None,
+) -> np.ndarray:
+    """Calibrate scores to [0, 1] via empirical percentile while preserving upper-tail ordering.
+
+    Values <= max(reference) map monotonically to [0, in_dist_cap].
+    Values > max(reference) map smoothly into (in_dist_cap, 1.0] instead of collapsing to 1.0.
+    """
+    s = np.asarray(scores, dtype=np.float64)
+    ref = np.asarray(reference, dtype=np.float64)
+    if s.size == 0:
+        return s.copy()
+    if ref.size == 0:
+        return np.zeros_like(s, dtype=np.float64)
+
+    base = _empirical_percentile(s, ref) * float(in_dist_cap)
+    ref_max = float(np.max(ref))
+    above = s > ref_max
+    if not np.any(above):
+        return np.clip(base, 0.0, 1.0)
+
+    out = base.copy()
+    excess = s[above] - ref_max
+    if bounded_upper is not None and bounded_upper > ref_max:
+        span = float(bounded_upper - ref_max)
+        tail_frac = np.clip(excess / span, 0.0, 1.0)
+    else:
+        spread = float(np.max(ref) - np.min(ref))
+        std_val = float(np.std(ref))
+        scale = max(spread * 3.0, std_val * 10.0, 100.0)
+        tail_frac = excess / (excess + scale)
+
+    out[above] = float(in_dist_cap) + (1.0 - float(in_dist_cap)) * tail_frac
+    return np.clip(out, 0.0, 1.0)
+
+
 def score_batch_gmm_oov(
     embeddings: np.ndarray,
     raw_texts: Sequence[str],
@@ -141,8 +181,8 @@ def score_batch_gmm_oov(
 
     gmm_ref = _calibration_reference(cfg, "gmm", gmm_raw)
     oov_ref = _calibration_reference(cfg, "oov", oov_raw)
-    gmm_cal = _empirical_percentile(gmm_raw, gmm_ref)
-    oov_cal = _empirical_percentile(oov_raw, oov_ref)
+    gmm_cal = tail_preserving_percentile(gmm_raw, gmm_ref, in_dist_cap=0.95, bounded_upper=None)
+    oov_cal = tail_preserving_percentile(oov_raw, oov_ref, in_dist_cap=0.95, bounded_upper=1.0)
     fw = cfg.get("fusion_weights")
     if isinstance(fw, dict) and "gmm" in fw and "oov" in fw:
         w_g = float(fw["gmm"])

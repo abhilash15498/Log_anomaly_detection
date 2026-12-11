@@ -42,6 +42,7 @@ if (
     or not hasattr(_mp_mod, "get_uploaded_batch_audit_data")
     or "run_id" not in getattr(_mp_mod.PersistedIncident, "__dataclass_fields__", {})
     or "gmm_weight" not in getattr(_mp_mod.PersistedIncident, "__dataclass_fields__", {})
+    or "schema_version" not in getattr(_mp_mod.PersistedIncident, "__dataclass_fields__", {})
     or "max_llm_calls" not in inspect.signature(_mp_mod.process_log_file_in_batches).parameters
 ):
     importlib.reload(_mp_mod)
@@ -531,15 +532,26 @@ with tab_observer:
                 "batch_id": summary["batch_id"],
                 "run_id": summary["run_id"],
                 "source_file": summary["source_file"],
+                "total_lines": summary["total_lines"],
                 "processed_lines": summary["processed_lines"],
+                "remaining_lines": summary["remaining_lines"],
                 "normal_events": summary["normal_events"],
                 "anomalies_detected": summary["anomalies_detected"],
+                "processing_errors": summary["processing_errors"],
+                "elapsed_seconds": summary["elapsed_seconds"],
+                "avg_ms_per_log": summary.get("avg_ms_per_log", 0.0),
+                "logs_per_second": summary.get("logs_per_second", 0.0),
+                "completion_status": summary.get("completion_status", "Completed"),
                 "first_drift_window": summary["first_drift_window"],
                 "first_drift_timestamp": summary["first_drift_timestamp"],
                 "gmm_scores": summary["gmm_scores"],
+                "gmm_raw_scores": summary.get("gmm_raw_scores", []),
                 "oov_scores": summary["oov_scores"],
+                "oov_raw_scores": summary.get("oov_raw_scores", []),
                 "hybrid_scores": summary["hybrid_scores"],
+                "threshold_used": summary.get("threshold_used"),
                 "predictions": summary["predictions"],
+                "drift_timeline": summary.get("drift_timeline", []),
             }
             if summary["first_anomaly"] is not None:
                 anomaly_detected = True
@@ -704,28 +716,114 @@ with tab_observer:
             st.success("Monitoring session completed. All observed logs conform to normal operational baseline.")
 
     if st.session_state.get("last_file_eval"):
+        import altair as _alt_fe
+
         fe = st.session_state["last_file_eval"]
         st.markdown("---")
         st.markdown("#### 📊 Detailed File Processing & Drift Evaluation")
-        ev1, ev2, ev3, ev4 = st.columns(4)
-        ev1.metric("Total Processed Lines", f"{fe['processed_lines']:,}")
+        _anom_pct = (fe["anomalies_detected"] / max(1, fe["processed_lines"])) * 100.0
+        ev1, ev2, ev3, ev4, ev5 = st.columns(5)
+        ev1.metric("Total Lines Processed", f"{fe['processed_lines']:,}")
         ev2.metric("Normal Events", f"{fe['normal_events']:,}")
-        ev3.metric("Anomalies Detected", f"{fe['anomalies_detected']:,}")
+        ev3.metric("Detected Anomalies", f"{fe['anomalies_detected']:,}")
+        ev4.metric("Anomaly Percentage", f"{_anom_pct:.2f}%")
         drift_win_lbl = f"Window {fe['first_drift_window']}" if fe["first_drift_window"] is not None else "None"
-        ev4.metric("Drift Detection Window", drift_win_lbl, delta=str(fe["first_drift_timestamp"] or "No sustained drift")[:19], delta_color="off")
+        ev5.metric("First Sustained Drift", drift_win_lbl, delta=str(fe["first_drift_timestamp"] or "No sustained drift")[:19], delta_color="off")
 
-        if fe["gmm_scores"] and fe["oov_scores"]:
+        if fe.get("gmm_scores") and fe.get("oov_scores"):
             g_arr = np.asarray(fe["gmm_scores"], dtype=float)
             o_arr = np.asarray(fe["oov_scores"], dtype=float)
             h_arr = np.asarray(fe["hybrid_scores"], dtype=float)
-            dist_df = pd.DataFrame(
-                [
-                    {"Signal": "GMM Score", "Min": round(float(g_arr.min()), 4), "Median": round(float(np.median(g_arr)), 4), "P95": round(float(np.percentile(g_arr, 95)), 4), "Max": round(float(g_arr.max()), 4)},
-                    {"Signal": "OOV Score", "Min": round(float(o_arr.min()), 4), "Median": round(float(np.median(o_arr)), 4), "P95": round(float(np.percentile(o_arr, 95)), 4), "Max": round(float(o_arr.max()), 4)},
-                    {"Signal": "Hybrid Score", "Min": round(float(h_arr.min()), 4), "Median": round(float(np.median(h_arr)), 4), "P95": round(float(np.percentile(h_arr, 95)), 4), "Max": round(float(h_arr.max()), 4)},
-                ]
-            )
+            g_raw_arr = np.asarray(fe.get("gmm_raw_scores") or [], dtype=float)
+            o_raw_arr = np.asarray(fe.get("oov_raw_scores") or [], dtype=float)
+            _thr_fe = fe.get("threshold_used")
+
+            st.markdown("##### Score Distribution Analytics")
+            _sc1, _sc2, _sc3 = st.columns(3)
+
+            def _hist_chart(arr_vals, title, color_hex, thr_line=None):
+                _sample = arr_vals if len(arr_vals) <= 5000 else arr_vals[:: max(1, len(arr_vals) // 5000)]
+                _df_h = pd.DataFrame({"Score": _sample})
+                _base = (
+                    _alt_fe.Chart(_df_h)
+                    .mark_bar(color=color_hex, opacity=0.85)
+                    .encode(
+                        x=_alt_fe.X("Score:Q", bin=_alt_fe.Bin(maxbins=25), scale=_alt_fe.Scale(domain=[0, 1])),
+                        y=_alt_fe.Y("count()", title="Events"),
+                        tooltip=["count()"],
+                    )
+                    .properties(title=title, height=220)
+                )
+                if thr_line is not None:
+                    _rule = _alt_fe.Chart(pd.DataFrame({"thr": [float(thr_line)]})).mark_rule(color="#EF4444", strokeDash=[4, 4], strokeWidth=2).encode(x="thr:Q")
+                    return _base + _rule
+                return _base
+
+            with _sc1:
+                st.altair_chart(_hist_chart(g_arr, "GMM Calibrated Score Distribution", "#38BDF8"), use_container_width=True)
+            with _sc2:
+                st.altair_chart(_hist_chart(o_arr, "OOV Calibrated Score Distribution", "#F59E0B"), use_container_width=True)
+            with _sc3:
+                st.altair_chart(_hist_chart(h_arr, f"Hybrid Score Distribution (thr={_thr_fe:.4f})" if _thr_fe is not None else "Hybrid Score Distribution", "#10B981", thr_line=_thr_fe), use_container_width=True)
+
+            def _stat_row(label, arr_s, check_sat=True):
+                if arr_s.size == 0:
+                    return {"Signal": label, "Min": "Unavailable", "Mean": "Unavailable", "Median": "Unavailable", "P95": "Unavailable", "Max": "Unavailable", "Saturated %": "Unavailable"}
+                sat_str = f"{float(np.mean(arr_s >= 1.0 - 1e-9) * 100.0):.2f}%" if check_sat else "N/A"
+                return {
+                    "Signal": label,
+                    "Min": f"{float(arr_s.min()):.4f}",
+                    "Mean": f"{float(arr_s.mean()):.4f}",
+                    "Median": f"{float(np.median(arr_s)):.4f}",
+                    "P95": f"{float(np.percentile(arr_s, 95)):.4f}",
+                    "Max": f"{float(arr_s.max()):.4f}",
+                    "Saturated %": sat_str,
+                }
+
+            st.markdown("##### Statistical Summary")
+            dist_df = pd.DataFrame([
+                _stat_row("Raw GMM (NLL)", g_raw_arr, check_sat=False),
+                _stat_row("Calibrated GMM", g_arr, check_sat=True),
+                _stat_row("Raw OOV", o_raw_arr, check_sat=True),
+                _stat_row("Calibrated OOV", o_arr, check_sat=True),
+                _stat_row("Hybrid Score", h_arr, check_sat=True),
+            ])
             st.dataframe(dist_df, use_container_width=True, hide_index=True)
+
+        _dtl = fe.get("drift_timeline") or []
+        if _dtl:
+            st.markdown("##### Chronological Drift Timeline")
+            _df_dt = pd.DataFrame(_dtl)
+            _df_melt = _df_dt.melt(
+                id_vars=["window_index", "status"],
+                value_vars=["gmm_wasserstein", "oov_wasserstein"],
+                var_name="Signal",
+                value_name="Wasserstein",
+            )
+            _drift_chart = (
+                _alt_fe.Chart(_df_melt)
+                .mark_line(point=True)
+                .encode(
+                    x=_alt_fe.X("window_index:Q", title="Processing Window"),
+                    y=_alt_fe.Y("Wasserstein:Q", title="Wasserstein Distance"),
+                    color=_alt_fe.Color("Signal:N", scale=_alt_fe.Scale(domain=["gmm_wasserstein", "oov_wasserstein"], range=["#38BDF8", "#F59E0B"])),
+                    tooltip=["window_index:Q", "Signal:N", "Wasserstein:Q", "status:N"],
+                )
+                .properties(height=220)
+            )
+            st.altair_chart(_drift_chart, use_container_width=True)
+            _sust_cnt = sum(1 for r in _dtl if r["status"] == "Sustained")
+            _trans_cnt = sum(1 for r in _dtl if r["status"] == "Transient")
+            st.caption(f"Windows evaluated: {len(_dtl)} | Normal: {len(_dtl) - _sust_cnt - _trans_cnt} | Transient shifts: {_trans_cnt} | Sustained drift windows: {_sust_cnt}")
+
+        st.markdown("##### Processing Performance")
+        _p1, _p2, _p3, _p4, _p5, _p6 = st.columns(6)
+        _p1.metric("Duration", f"{fe.get('elapsed_seconds', 0.0):.3f}s")
+        _p2.metric("Avg Time / Log", f"{fe.get('avg_ms_per_log', 0.0):.3f} ms")
+        _p3.metric("Throughput", f"{fe.get('logs_per_second', 0.0):,.1f} /s")
+        _p4.metric("Errors", f"{fe.get('processing_errors', 0)}")
+        _p5.metric("Remaining Lines", f"{fe.get('remaining_lines', 0):,}")
+        _p6.metric("Status", str(fe.get("completion_status", "Completed")))
 
         labels_csv = st.file_uploader(
             "Optional: Upload Ground-Truth Labels CSV for Post-Hoc Evaluation Only (never used as detector input)",
@@ -965,20 +1063,23 @@ def _render_uploaded_audit_view(pipeline_obj) -> None:
         _inc_wo = getattr(active_inc, "oov_weight", None)
         _inc_gmm_raw = getattr(active_inc, "gmm_raw_score", None)
         _inc_oov_raw = getattr(active_inc, "oov_raw_score", None)
+        _inc_schema = getattr(active_inc, "schema_version", None)
         _wg = _inc_wg if _inc_wg is not None else float(_cfg_fw.get("gmm", 0.5))
         _wo = _inc_wo if _inc_wo is not None else float(_cfg_fw.get("oov", 0.5))
-        _raw_gmm_str = f"{_inc_gmm_raw:.4f}" if _inc_gmm_raw is not None else "N/A (legacy record)"
+        _raw_gmm_str = f"{_inc_gmm_raw:.4f}" if _inc_gmm_raw is not None else "Unavailable — legacy record"
         _raw_oov_val = (
             _inc_oov_raw
             if _inc_oov_raw is not None
             else 0.5 * (active_inc.unseen_token_ratio + float(active_inc.unseen_template))
         )
         with st.expander("🔬 Scoring & Decision Diagnostics (Raw vs Calibrated)", expanded=True):
+            if _inc_schema is None and _inc_gmm_raw is None:
+                st.caption("ℹ️ Legacy persisted record (pre-v2.0 schema): raw GMM NLL was not recorded at ingestion time.")
             st.markdown(
-                f"- **Raw GMM NLL:** `{_raw_gmm_str}` | **Calibrated GMM:** `{active_inc.gmm_score:.4f}`\n"
-                f"- **Raw OOV Score:** `{_raw_oov_val:.4f}` | **Calibrated OOV:** `{active_inc.oov_score:.4f}`\n"
-                f"- **Hybrid Formula:** `{_wg:.2f} * GMM_cal + {_wo:.2f} * OOV_cal` = `{active_inc.combined_score:.4f}`\n"
-                f"- **Detection Threshold:** `{active_inc.threshold:.4f}` | **Final Decision:** `{'ANOMALY' if active_inc.is_anomaly else 'NORMAL'}`"
+                f"- **Raw GMM NLL:** `{_raw_gmm_str}` | **Calibrated GMM:** `{active_inc.gmm_score:.4f}` — *how unusual the event is under the learned density model*\n"
+                f"- **Raw OOV Score:** `{_raw_oov_val:.4f}` | **Calibrated OOV:** `{active_inc.oov_score:.4f}` — *how unfamiliar its tokens or log pattern are*\n"
+                f"- **Hybrid Formula:** `{_wg:.2f} × GMM_cal + {_wo:.2f} × OOV_cal` = `{active_inc.combined_score:.4f}` — *combined calibrated anomaly score*\n"
+                f"- **Disagreement |G - O|:** `{active_inc.disagreement_score:.4f}` | **Threshold:** `{active_inc.threshold:.4f}` | **Final Decision:** `{'ANOMALY' if active_inc.is_anomaly else 'NORMAL'}`"
             )
 
         st.markdown("**Original Raw Log Entry:**")

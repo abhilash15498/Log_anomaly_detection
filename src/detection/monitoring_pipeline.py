@@ -92,6 +92,7 @@ class PersistedIncident:
     oov_raw_score: Optional[float] = None
     gmm_weight: Optional[float] = None
     oov_weight: Optional[float] = None
+    schema_version: Optional[str] = None
 
 
 class IncrementalLogTailer:
@@ -541,6 +542,7 @@ class EndToEndMonitoringPipeline:
                 oov_raw_score=float(detail.oov_raw_score),
                 gmm_weight=round(_wg_norm, 4),
                 oov_weight=round(_wo_norm, 4),
+                schema_version="2.0",
             )
             processed_records.append(rec)
 
@@ -663,11 +665,15 @@ def process_log_file_in_batches(
     sample_anomalies: List[PersistedIncident] = []
     unseen_patterns: List[Dict[str, object]] = []
     gmm_scores: List[float] = []
+    gmm_raw_scores: List[float] = []
     oov_scores: List[float] = []
+    oov_raw_scores: List[float] = []
     hybrid_scores: List[float] = []
     predictions: List[int] = []
+    threshold_used: Optional[float] = None
     first_drift_window: Optional[int] = None
     first_drift_timestamp: Optional[str] = None
+    prev_hist_len = len(pipeline.drift_monitor.history)
     prev_sustained_count = sum(1 for w in pipeline.drift_monitor.history if w.sustained_drift)
 
     t0 = _time.perf_counter()
@@ -690,8 +696,13 @@ def process_log_file_in_batches(
                 processed_lines += len(records)
                 for rec in records:
                     gmm_scores.append(rec.gmm_score)
+                    if rec.gmm_raw_score is not None:
+                        gmm_raw_scores.append(rec.gmm_raw_score)
                     oov_scores.append(rec.oov_score)
+                    if rec.oov_raw_score is not None:
+                        oov_raw_scores.append(rec.oov_raw_score)
                     hybrid_scores.append(rec.combined_score)
+                    threshold_used = rec.threshold
                     predictions.append(1 if rec.is_anomaly else 0)
                     if rec.is_anomaly:
                         anomalies_detected += 1
@@ -737,6 +748,22 @@ def process_log_file_in_batches(
         pipeline.recent_logs = prev_recent_logs
 
     elapsed = _time.perf_counter() - t0
+    drift_timeline = [
+        {
+            "window_index": int(w.window_index),
+            "gmm_wasserstein": float(w.gmm_wasserstein),
+            "oov_wasserstein": float(w.oov_wasserstein),
+            "unseen_template_rate": float(w.unseen_template_rate),
+            "window_drifted": bool(w.window_drifted),
+            "sustained_drift": bool(w.sustained_drift),
+            "status": (
+                "Sustained"
+                if w.sustained_drift
+                else ("Transient" if w.window_drifted else "Normal")
+            ),
+        }
+        for w in pipeline.drift_monitor.history[prev_hist_len:]
+    ]
     unseen_templates_count = len({r.get("template") for r in unseen_patterns if r.get("unseen_template")})
     if not already_persisted:
         save_batch_summary(
@@ -768,17 +795,24 @@ def process_log_file_in_batches(
         "normal_events": int(normal_events),
         "processing_errors": int(processing_errors),
         "elapsed_seconds": round(elapsed, 3),
+        "avg_ms_per_log": round((elapsed * 1000.0 / processed_lines), 3) if processed_lines > 0 else 0.0,
+        "logs_per_second": round((processed_lines / elapsed), 1) if elapsed > 0 else 0.0,
+        "completion_status": "Completed" if processing_errors == 0 else f"Completed with {processing_errors} error(s)",
         "first_anomaly": first_anomaly,
         "recent_logs": recent_logs,
         "recent_records": recent_records,
         "sample_anomalies": sample_anomalies,
         "unseen_patterns": unseen_patterns,
         "gmm_scores": gmm_scores,
+        "gmm_raw_scores": gmm_raw_scores,
         "oov_scores": oov_scores,
+        "oov_raw_scores": oov_raw_scores,
         "hybrid_scores": hybrid_scores,
+        "threshold_used": threshold_used,
         "predictions": predictions,
         "first_drift_window": first_drift_window,
         "first_drift_timestamp": first_drift_timestamp,
+        "drift_timeline": drift_timeline,
     }
 
 
