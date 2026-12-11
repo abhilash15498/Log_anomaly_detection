@@ -47,6 +47,9 @@ if (
     importlib.reload(_mp_mod)
 
 from src.detection.monitoring_pipeline import (
+    ADAPTATION_LOG_FILE,
+    BATCH_SUMMARY_FILE,
+    INCIDENTS_FILE,
     EndToEndMonitoringPipeline,
     IncrementalLogTailer,
     evaluate_predictions_against_labels_csv,
@@ -56,6 +59,7 @@ from src.detection.monitoring_pipeline import (
     process_log_file_in_batches,
     save_uploaded_log_file,
 )
+from src.dashboard.feedback import FEEDBACK_FILE
 from src.ingestion.fault_injector import generate_log_event
 from src.llm.diagnose import diagnose_anomaly
 from src.preprocessing.parser import parse_log_line
@@ -69,6 +73,46 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="collapsed",
 )
+
+
+def _file_sig(path: Path):
+    try:
+        st_res = path.stat()
+        return (int(st_res.st_mtime_ns), int(st_res.st_size))
+    except OSError:
+        return (0, 0)
+
+
+@st.cache_data(show_spinner=False)
+def _cached_load_persisted_incidents(sig, loader_id: int):
+    return load_persisted_incidents()
+
+
+@st.cache_data(show_spinner=False)
+def _cached_load_adaptation_history(sig, loader_id: int):
+    return load_adaptation_history()
+
+
+@st.cache_resource(show_spinner=False)
+def _cached_load_models(model_dir_str):
+    return load_models(model_dir=Path(model_dir_str) if model_dir_str else None)
+
+
+@st.cache_data(show_spinner=False)
+def _cached_hdfs_detect_detailed(limit: int = 1000):
+    return detect_detailed(limit=limit)
+
+
+@st.cache_data(show_spinner=False)
+def _cached_batch_audit_data(batch_id: str, inc_sig, sum_sig, fb_sig):
+    return get_uploaded_batch_audit_data(batch_id)
+
+
+@st.cache_data(show_spinner=False)
+def _cached_load_phase12_benchmark(sig):
+    import json as _json_p12
+    p12_path = PROJECT_ROOT / "experiments" / "phase12" / "benchmark_hdfs_bgl.json"
+    return _json_p12.loads(p12_path.read_text(encoding="utf-8"))
 
 # Enterprise Modern UI Styling
 st.markdown("""
@@ -167,8 +211,8 @@ if (
         st.session_state.pipeline_init_error = str(exc)
 
 pipeline = st.session_state.e2e_pipeline
-persisted_incidents = load_persisted_incidents()
-adaptation_history = load_adaptation_history()
+persisted_incidents = _cached_load_persisted_incidents(_file_sig(INCIDENTS_FILE), id(load_persisted_incidents))
+adaptation_history = _cached_load_adaptation_history(_file_sig(ADAPTATION_LOG_FILE), id(load_adaptation_history))
 
 # Section 1: Infrastructure Overview (KPIs — strictly scoped to current run)
 st.markdown("### 1. Infrastructure Overview (Current Processing Run)")
@@ -812,7 +856,12 @@ def _render_uploaded_audit_view(pipeline_obj) -> None:
     default_batch = file_eval["batch_id"] if (file_eval and file_eval.get("batch_id") in batches) else batches[0]
     sel_batch = st.selectbox("Select Uploaded File Batch:", batches, index=batches.index(default_batch), key="tab3_batch_sel")
 
-    audit = get_uploaded_batch_audit_data(sel_batch)
+    audit = _cached_batch_audit_data(
+        sel_batch,
+        _file_sig(INCIDENTS_FILE),
+        _file_sig(BATCH_SUMMARY_FILE),
+        _file_sig(FEEDBACK_FILE),
+    )
     batch_incidents = audit["incidents"]
     source_name = audit["source_file"]
     total_ingested = audit["processed_lines"]
@@ -870,7 +919,15 @@ def _render_uploaded_audit_view(pipeline_obj) -> None:
         if not filtered:
             st.warning("No incidents match the filter.")
             return
-        preview_slice = filtered[:500]
+        page_size = 100
+        total_pages = max(1, (len(filtered) + page_size - 1) // page_size)
+        page_num = (
+            st.number_input("Page", min_value=1, max_value=total_pages, value=1, step=1, key=f"tab3_page_{sel_batch}")
+            if total_pages > 1
+            else 1
+        )
+        start_idx = (int(page_num) - 1) * page_size
+        preview_slice = filtered[start_idx : start_idx + page_size]
         df_up = pd.DataFrame([
             {
                 "Incident ID": i.log_id,
@@ -883,7 +940,10 @@ def _render_uploaded_audit_view(pipeline_obj) -> None:
             }
             for i in preview_slice
         ])
-        st.caption(f"Showing top {len(preview_slice):,} of {len(filtered):,} unique batch incidents. **Click a row to inspect:**")
+        st.caption(
+            f"Showing {start_idx + 1:,}–{start_idx + len(preview_slice):,} of {len(filtered):,} unique batch incidents "
+            f"(Page {page_num}/{total_pages}). **Click a row to inspect:**"
+        )
         sel_ev = st.dataframe(df_up, use_container_width=True, height=460, selection_mode="single-row", on_select="rerun", key=f"tab3_file_df_{sel_batch}")
         sel_rows = sel_ev.selection.rows if sel_ev else []
         active_inc = preview_slice[sel_rows[0]] if (sel_rows and sel_rows[0] < len(preview_slice)) else preview_slice[0]
@@ -1007,7 +1067,7 @@ with tab_audit:
         st.markdown("### 📋 Offline HDFS Benchmark Evaluation")
         col_kpi1, col_kpi2, col_kpi3, col_kpi4 = st.columns(4)
 
-        all_details = detect_detailed(limit=1000)
+        all_details = _cached_hdfs_detect_detailed(limit=1000)
         gmm_arr = np.asarray([d.gmm_calibrated_score for d in all_details], dtype=np.float64)
         oov_arr = np.asarray([d.oov_calibrated_score for d in all_details], dtype=np.float64)
         dis_arr = compute_disagreement(gmm_arr, oov_arr) if len(all_details) else np.empty(0)
@@ -1017,7 +1077,7 @@ with tab_audit:
         drift_status_label = "STABLE"
         drift_detail_txt = "0 drifted windows"
         if len(all_details) >= 20:
-            _, _, _cfg_dash = load_models()
+            _, _, _cfg_dash = _cached_load_models(None)
             _refs = _cfg_dash.get("calibration_references", {})
             _g_ref = np.asarray(_refs.get("gmm", gmm_arr), dtype=np.float64)
             _o_ref = np.asarray(_refs.get("oov", oov_arr), dtype=np.float64)
@@ -1262,73 +1322,171 @@ with tab_audit:
                         st.rerun()
 
 # -------------------------------------------------------------------
-# TAB 3: MULTI-DATASET BENCHMARK & MODEL COMPARISON
+# TAB 4: PRIMARY BENCHMARK & EVALUATION (HDFS & BGL)
 # -------------------------------------------------------------------
 with tab_multi:
-    import json as _json
+    import altair as _alt
 
-    st.markdown("### 📊 Multi-Dataset Benchmark & Cross-Dataset Evaluation (GMM + OOV)")
-    within_path = PROJECT_ROOT / "experiments" / "within_dataset" / "all_datasets.json"
-    cross_path = PROJECT_ROOT / "experiments" / "cross_dataset" / "cross_dataset_results.json"
+    st.markdown("### 📊 Primary Benchmark & Evaluation — HDFS & BGL (Proposed GMM + OOV)")
+    st.caption(
+        "5-seed evaluation on untouched test partitions (`seeds = [42, 7, 13, 101, 202]`). "
+        "GMM captures multivariate event-frequency deviations; OOV captures unseen templates, tokens, and combinations."
+    )
 
-    if not within_path.is_file():
-        st.info("Multi-dataset results not yet generated. Run `python -m src.detection.multi_dataset_runner`.")
+    p12_path = PROJECT_ROOT / "experiments" / "phase12" / "benchmark_hdfs_bgl.json"
+    if not p12_path.is_file():
+        st.info("Phase 12 benchmark results not found. Run `python -m src.detection.phase12_benchmark`.")
     else:
-        within_data = _json.loads(within_path.read_text(encoding="utf-8"))
-        ds_choice = st.selectbox("Select Dataset:", list(within_data.keys()), index=0)
-        ds_block = within_data[ds_choice]
-        if ds_choice == "HDFS":
-            eval_block = ds_block
-        else:
-            eval_block = ds_block["chronological"]
+        bdata = _cached_load_phase12_benchmark(_file_sig(p12_path))
+        ds_choice = st.radio("Select Benchmark Dataset:", ["HDFS", "BGL"], horizontal=True, key="tab4_bench_ds")
+        ds_block = bdata[ds_choice]
+        gmm_cfg = ds_block["gmm_config"]
+        oov_cfg = ds_block["oov_config"]
+        hyb_cfg = ds_block["hybrid_config"]
 
-        run0 = eval_block["runs"][0]
-        gmm_cfg = run0["gmm_selected_config"]
-        timing = run0["timing_and_memory"]
-        comp = run0["complementarity"]
+        n_test_total = int(ds_block["n_test_sessions"])
+        n_test_anom = int(ds_block["n_test_anomalies"])
+        n_test_norm = n_test_total - n_test_anom
 
-        c1, c2, c3, c4 = st.columns(4)
-        c1.metric("Fit Normal Sessions", f"{run0['n_fit_normal']:,}")
-        c2.metric("Cal Normal Sessions", f"{run0['n_cal_normal']:,}")
-        c3.metric("Test Sessions", f"{run0['n_test']:,}", delta=f"{run0['n_test_anomalies']} anomalies", delta_color="off")
-        c4.metric("GMM Config", f"K={gmm_cfg['n_components']} ({gmm_cfg['covariance_type']})", delta=f"PCA={gmm_cfg['pca_components']}", delta_color="off")
-
-        st.markdown("#### Model & Fusion Comparison")
-        rows = []
-        for m_name, m_vals in run0["methods"].items():
-            rows.append({
-                "Method": m_name,
-                "Precision": f"{m_vals['precision']:.4f}",
-                "Recall": f"{m_vals['recall']:.4f}",
-                "F1": f"{m_vals['f1']:.4f}",
-                "PR-AUC": f"{m_vals['pr_auc']:.4f}",
-                "ROC-AUC": f"{m_vals['roc_auc']:.4f}",
-                "TP": m_vals["tp"],
-                "FP": m_vals["fp"],
-                "FN": m_vals["fn"],
-                "FP / 1k": f"{m_vals['fp_per_1000']:.2f}",
-            })
-        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
-
-        st.markdown(
-            f"**Complementarity:** Pearson(GMM, OOV) = `{comp['pearson_gmm_oov']:.3f}` | "
-            f"Both caught: `{comp['both_caught']}` | GMM-only caught: `{comp['oov_missed_gmm_caught']}` | "
-            f"OOV-only caught: `{comp['gmm_missed_oov_caught']}`"
+        c1, c2, c3, c4, c5 = st.columns(5)
+        c1.metric("Dataset", ds_choice, delta=f"{len(ds_block['seeds'])} seeds", delta_color="off")
+        c2.metric("Training (Normal)", f"{ds_block['n_fit_normal']:,}")
+        c3.metric("Normal-Cal / Val", f"{ds_block['n_cal_normal']:,} / {ds_block['n_val_sessions']:,}")
+        c4.metric("Test Sessions", f"{n_test_total:,}", delta=f"{n_test_norm:,} Normal | {n_test_anom:,} Anom", delta_color="off")
+        c5.metric(
+            "GMM / Hybrid Config",
+            f"K={gmm_cfg.get('n_components', 8)} ({gmm_cfg.get('covariance_type', 'diag')})",
+            delta=str(hyb_cfg.get("threshold_selection", "validation")),
+            delta_color="off",
         )
         st.caption(
-            f"Training time: GMM {timing['gmm_train_seconds']:.2f}s, OOV {timing['oov_train_seconds']:.2f}s | "
-            f"Model sizes: GMM {timing.get('gmm_bytes', 0):,} B, OOV {timing.get('oov_bytes', 0):,} B"
+            f"**Split Protocol:** {ds_block['split_protocol']}  |  "
+            f"**OOV Config:** {oov_cfg.get('type')}  |  "
+            f"**Selected Hybrid:** {hyb_cfg}"
         )
 
-        col_img1, col_img2 = st.columns(2)
-        pr_img = PROJECT_ROOT / "reports" / "pr_curves_multi_dataset.png"
-        cmp_img = PROJECT_ROOT / "reports" / "multi_dataset_comparison.png"
-        if pr_img.is_file():
-            col_img1.image(str(pr_img), caption="Precision-Recall Curves Across Datasets")
-        if cmp_img.is_file():
-            col_img2.image(str(cmp_img), caption="Multi-Dataset PR-AUC Comparison")
+        st.markdown(f"#### Model Comparison Table — {ds_choice} (5-Seed Mean ± Std)")
+        st.info(
+            "**Why Hybrid GMM + OOV?** Density-based anomaly detection (GMM) detects abnormal multivariate event-count "
+            "distributions, while Out-of-Vocabulary (OOV) detection flags unseen templates, tokens, and event combinations. "
+            "Combining both signals with validation-selected fusion improves precision-recall trade-offs."
+        )
 
-        if cross_path.is_file():
-            st.markdown("#### Cross-Dataset Zero-Shot OOV Transfer")
-            cross_rows = _json.loads(cross_path.read_text(encoding="utf-8"))
-            st.dataframe(pd.DataFrame(cross_rows), use_container_width=True, hide_index=True)
+        def _build_comp_df(summary_dict):
+            rows = []
+            for m_key in ("GMM only", "OOV only", "GMM + OOV (Proposed)"):
+                mv = summary_dict[m_key]
+                rows.append({
+                    "Method": f"★ {m_key}" if "Proposed" in m_key else m_key,
+                    "Precision": f"{mv['precision']['mean']:.4f} ± {mv['precision']['std']:.4f}",
+                    "Recall": f"{mv['recall']['mean']:.4f} ± {mv['recall']['std']:.4f}",
+                    "F1": f"{mv['f1']['mean']:.4f} ± {mv['f1']['std']:.4f}",
+                    "PR-AUC": f"{mv['pr_auc']['mean']:.4f} ± {mv['pr_auc']['std']:.4f}",
+                    "ROC-AUC": f"{mv['roc_auc']['mean']:.4f} ± {mv['roc_auc']['std']:.4f}",
+                    "FP": f"{mv['fp']['mean']:.1f}",
+                    "FN": f"{mv['fn']['mean']:.1f}",
+                })
+            return pd.DataFrame(rows)
+
+        comp_df = _build_comp_df(ds_block["summary"])
+        st.dataframe(
+            comp_df.style.apply(
+                lambda r: ["background-color: #064E3B; color: #ECFDF5; font-weight: 700;" if "Proposed" in str(r["Method"]) else "" for _ in r],
+                axis=1,
+            ),
+            use_container_width=True,
+            hide_index=True,
+        )
+
+        st.markdown("#### Side-by-Side Precision-Recall Curves (Actual Test Scores & Labels)")
+        color_scale = _alt.Scale(
+            domain=["GMM only", "OOV only", "GMM + OOV (Proposed)"],
+            range=["#38BDF8", "#F59E0B", "#10B981"],
+        )
+
+        def _pr_chart(dataset_key: str, panel_title: str):
+            curves = bdata[dataset_key]["pr_curves"]
+            pts = []
+            for m_name in ("GMM only", "OOV only", "GMM + OOV (Proposed)"):
+                c = curves[m_name]
+                lbl = f"{m_name} (AP={c['pr_auc']:.4f})"
+                for rec_v, prec_v in zip(c["recall"], c["precision"]):
+                    pts.append({"Recall": rec_v, "Precision": prec_v, "Method": m_name, "Legend": lbl})
+            df_c = pd.DataFrame(pts)
+            return (
+                _alt.Chart(df_c)
+                .mark_line(strokeWidth=2.5)
+                .encode(
+                    x=_alt.X("Recall:Q", scale=_alt.Scale(domain=[0, 1])),
+                    y=_alt.Y("Precision:Q", scale=_alt.Scale(domain=[0, 1.05])),
+                    color=_alt.Color("Method:N", scale=color_scale, legend=_alt.Legend(title="Method")),
+                    strokeWidth=_alt.condition(_alt.datum.Method == "GMM + OOV (Proposed)", _alt.value(3.5), _alt.value(2.0)),
+                    tooltip=["Method:N", "Recall:Q", "Precision:Q"],
+                )
+                .properties(title=panel_title, height=320)
+            )
+
+        p_col1, p_col2 = st.columns(2)
+        with p_col1:
+            st.altair_chart(_pr_chart("HDFS", f"Panel A: HDFS PR Curve (Proposed AP={bdata['HDFS']['pr_curves']['GMM + OOV (Proposed)']['pr_auc']:.4f})"), use_container_width=True)
+        with p_col2:
+            st.altair_chart(_pr_chart("BGL", f"Panel B: BGL PR Curve (Proposed AP={bdata['BGL']['pr_curves']['GMM + OOV (Proposed)']['pr_auc']:.4f})"), use_container_width=True)
+
+        st.markdown("#### Multi-Dataset PR-AUC Comparison (HDFS vs BGL)")
+        bar_rows = []
+        for d_name in ("HDFS", "BGL"):
+            for m_name in ("GMM only", "OOV only", "GMM + OOV (Proposed)"):
+                ap_val = bdata[d_name]["summary"][m_name]["pr_auc"]["mean"]
+                bar_rows.append({"Dataset": d_name, "Method": m_name, "PR-AUC": round(ap_val, 4)})
+        df_bar = pd.DataFrame(bar_rows)
+        bars = (
+            _alt.Chart(df_bar)
+            .mark_bar()
+            .encode(
+                x=_alt.X("Method:N", axis=_alt.Axis(labels=False, title=None)),
+                y=_alt.Y("PR-AUC:Q", scale=_alt.Scale(domain=[0, 1.08])),
+                color=_alt.Color("Method:N", scale=color_scale),
+                column=_alt.Column("Dataset:N", title=None),
+                tooltip=["Dataset:N", "Method:N", "PR-AUC:Q"],
+            )
+            .properties(width=240, height=260)
+        )
+        st.altair_chart(bars, use_container_width=False)
+        st.dataframe(df_bar.pivot(index="Dataset", columns="Method", values="PR-AUC"), use_container_width=True)
+
+        st.markdown("#### HDFS vs BGL Research Findings")
+        h_sum = bdata["HDFS"]["summary"]
+        b_sum = bdata["BGL"]["summary"]
+        findings_df = pd.DataFrame([
+            {
+                "Dimension": "Dataset Characteristics",
+                "HDFS": "575,061 block sessions (29 templates); hash-split session benchmark",
+                "BGL": "14,494 chronological 5-min windows (4.74M+ logs); time-ordered stream",
+            },
+            {
+                "Dimension": "Test Size & Class Imbalance",
+                "HDFS": f"{bdata['HDFS']['n_test_sessions']:,} blocks ({bdata['HDFS']['n_test_anomalies']:,} anomalies; ~2.9%)",
+                "BGL": f"{bdata['BGL']['n_test_sessions']:,} windows ({bdata['BGL']['n_test_anomalies']:,} anomalies; ~7.8%)",
+            },
+            {
+                "Dimension": "GMM Performance (5-seed)",
+                "HDFS": f"F1 {h_sum['GMM only']['f1']['mean']:.4f} | PR-AUC {h_sum['GMM only']['pr_auc']['mean']:.4f}",
+                "BGL": f"F1 {b_sum['GMM only']['f1']['mean']:.4f} | PR-AUC {b_sum['GMM only']['pr_auc']['mean']:.4f}",
+            },
+            {
+                "Dimension": "OOV Performance (5-seed)",
+                "HDFS": f"F1 {h_sum['OOV only']['f1']['mean']:.4f} | PR-AUC {h_sum['OOV only']['pr_auc']['mean']:.4f} (Combination-OOV)",
+                "BGL": f"F1 {b_sum['OOV only']['f1']['mean']:.4f} | PR-AUC {b_sum['OOV only']['pr_auc']['mean']:.4f} (ImprovedOOV)",
+            },
+            {
+                "Dimension": "GMM + OOV (Proposed, 5-seed)",
+                "HDFS": f"F1 {h_sum['GMM + OOV (Proposed)']['f1']['mean']:.4f} | PR-AUC {h_sum['GMM + OOV (Proposed)']['pr_auc']['mean']:.4f}",
+                "BGL": f"F1 {b_sum['GMM + OOV (Proposed)']['f1']['mean']:.4f} | PR-AUC {b_sum['GMM + OOV (Proposed)']['pr_auc']['mean']:.4f}",
+            },
+            {
+                "Dimension": "Concept Drift & Limitations",
+                "HDFS": "Low template diversity (29); no real timestamps (hash split, not chronological drift)",
+                "BGL": "Genuine chronological drift & unseen templates; high temporal variance limits F1",
+            },
+        ])
+        st.dataframe(findings_df, use_container_width=True, hide_index=True)
