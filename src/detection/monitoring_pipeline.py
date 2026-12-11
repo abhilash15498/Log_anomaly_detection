@@ -367,20 +367,6 @@ class EndToEndMonitoringPipeline:
         det_res: DetectionResult,
         metrics: Optional[Dict[str, float]],
     ) -> Dict[str, object]:
-        budget_cap = max(self.llm_min_calls, int(self.llm_budget_fraction * max(self.total_events, 1)))
-        if self.max_llm_calls is not None:
-            budget_cap = min(budget_cap, self.max_llm_calls)
-        if self.llm_calls_used >= budget_cap:
-            return {
-                "diagnosis_status": "budget_deferred",
-                "severity": "high" if det_res.anomaly_score >= 0.85 else "medium",
-                "explanation": (
-                    f"Diagnosis deferred: LLM call budget reached ({self.llm_calls_used}/{budget_cap}). "
-                    "Anomaly alert retained in queue."
-                ),
-                "recommended_actions": [],
-            }
-
         reasoner = get_reasoner()
         if not reasoner.is_connected:
             return {
@@ -390,6 +376,27 @@ class EndToEndMonitoringPipeline:
                     "LLM diagnosis unavailable (GROQ_API_KEY not configured or LLM service unreachable). "
                     "Anomaly alert retained without fabricated diagnosis."
                 ),
+                "recommended_actions": [],
+            }
+
+        budget_cap = max(self.llm_min_calls, int(self.llm_budget_fraction * max(self.total_events, 1)))
+        if self.max_llm_calls is not None:
+            budget_cap = min(budget_cap, self.max_llm_calls)
+        if self.llm_calls_used >= budget_cap:
+            if budget_cap == 0 or (self.max_llm_calls is not None and self.max_llm_calls == self.llm_calls_used):
+                msg = (
+                    "Diagnosis deferred during batch processing; use On-Demand Diagnosis in the Audit tab. "
+                    "Anomaly alert retained in queue."
+                )
+            else:
+                msg = (
+                    f"Diagnosis deferred: LLM call budget reached ({self.llm_calls_used}/{budget_cap}). "
+                    "Anomaly alert retained in queue."
+                )
+            return {
+                "diagnosis_status": "budget_deferred",
+                "severity": "high" if det_res.anomaly_score >= 0.85 else "medium",
+                "explanation": msg,
                 "recommended_actions": [],
             }
 
@@ -627,7 +634,9 @@ def process_log_file_in_batches(
 
     run_id = f"run_{uuid.uuid4().hex[:8]}"
     prev_run_id = pipeline.run_id
+    prev_recent_logs = list(pipeline.recent_logs)
     pipeline.run_id = run_id
+    pipeline.recent_logs = []
 
     tailer = IncrementalLogTailer(path)
     processed_lines = 0
@@ -711,6 +720,7 @@ def process_log_file_in_batches(
     finally:
         pipeline.max_llm_calls = prev_max_llm
         pipeline.run_id = prev_run_id
+        pipeline.recent_logs = prev_recent_logs
 
     elapsed = _time.perf_counter() - t0
     unseen_templates_count = len({r.get("template") for r in unseen_patterns if r.get("unseen_template")})
@@ -866,14 +876,21 @@ def get_uploaded_batch_audit_data(
     summaries = load_batch_summaries(sum_path)
     meta = summaries.get(batch_id, {})
 
-    anomalies_cnt = len(batch_incidents)
-    processed_lines = int(meta.get("processed_lines", anomalies_cnt))
-    normal_events = int(meta.get("normal_events", max(0, processed_lines - anomalies_cnt)))
-    anomaly_pct = (anomalies_cnt / processed_lines * 100.0) if processed_lines > 0 else 0.0
     source_file = str(
         meta.get("source_file")
         or (batch_incidents[0].source_file if batch_incidents and batch_incidents[0].source_file else batch_id.split(":")[0])
     )
+    anomalies_cnt = len(batch_incidents)
+    if "processed_lines" in meta:
+        processed_lines = int(meta["processed_lines"])
+    elif (UPLOAD_DIR / source_file).is_file():
+        with open(UPLOAD_DIR / source_file, "r", encoding="utf-8", errors="ignore") as _sf:
+            processed_lines = sum(1 for _ln in _sf if _ln.strip())
+        processed_lines = max(processed_lines, anomalies_cnt)
+    else:
+        processed_lines = anomalies_cnt
+    normal_events = int(meta.get("normal_events", max(0, processed_lines - anomalies_cnt)))
+    anomaly_pct = (anomalies_cnt / processed_lines * 100.0) if processed_lines > 0 else 0.0
     unseen_templates = sorted({i.template for i in batch_incidents if i.unseen_template})
 
     fb_records = load_feedback(feedback_path) if feedback_path is not None else load_feedback()

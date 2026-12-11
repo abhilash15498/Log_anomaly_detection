@@ -911,9 +911,47 @@ def _render_uploaded_audit_view(pipeline_obj) -> None:
             tag = "🔴 [ROOT EVENT]" if ctx_ln == active_inc.raw_text else "⚪ [CONTEXT]"
             st.markdown(f"<div class='log-row {cls}'>{tag} {ctx_ln}</div>", unsafe_allow_html=True)
 
-        st.markdown(f"**Root-Cause Diagnosis (`{active_inc.diagnosis_status}`):** {active_inc.explanation}")
-        for act in active_inc.recommended_actions:
+        _diag_override = st.session_state.get(f"ondemand_diag_{active_inc.log_id}")
+        _diag_status = _diag_override["diagnosis_status"] if _diag_override else active_inc.diagnosis_status
+        _diag_expl = _diag_override["explanation"] if _diag_override else active_inc.explanation
+        _diag_actions = _diag_override["recommended_actions"] if _diag_override else active_inc.recommended_actions
+
+        st.markdown(f"**Root-Cause Diagnosis (`{_diag_status}`):** {_diag_expl}")
+        for act in _diag_actions:
             st.code(act, language="bash")
+
+        if _diag_status != "diagnosed_llm":
+            if st.button("🤖 Run On-Demand Groq Diagnosis", key=f"t3_diag_{active_inc.log_id}", use_container_width=True):
+                from src.llm.diagnose import diagnose_anomaly, get_reasoner
+                from src.schemas import DetectionResult
+
+                _reasoner = get_reasoner()
+                if not _reasoner.is_connected:
+                    st.session_state[f"ondemand_diag_{active_inc.log_id}"] = {
+                        "diagnosis_status": "diagnosis_unavailable",
+                        "explanation": "LLM diagnosis unavailable (GROQ_API_KEY not configured or LLM service unreachable).",
+                        "recommended_actions": [],
+                    }
+                else:
+                    _det = DetectionResult(
+                        log_id=active_inc.log_id,
+                        timestamp=active_inc.timestamp,
+                        source=active_inc.source,
+                        raw_text=active_inc.raw_text,
+                        anomaly_score=active_inc.combined_score,
+                        threshold=active_inc.threshold,
+                        is_anomaly=True,
+                        gmm_score=active_inc.gmm_score,
+                        oov_score=active_inc.oov_score,
+                        context_window=list(active_inc.context_window),
+                    )
+                    _rep = diagnose_anomaly(_det)
+                    st.session_state[f"ondemand_diag_{active_inc.log_id}"] = {
+                        "diagnosis_status": "diagnosed_llm",
+                        "explanation": _rep.explanation,
+                        "recommended_actions": list(_rep.recommended_actions),
+                    }
+                st.rerun()
 
         fb1, fb2 = st.columns(2)
         with fb1:

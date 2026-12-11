@@ -117,3 +117,79 @@ def test_tab3_dataset_switching_and_fallback_in_apptest(monkeypatch):
     at.radio(key="tab3_audit_source").set_value("HDFS Benchmark").run()
     assert not at.exception
     assert any("Offline HDFS Benchmark Evaluation" in md.value for md in at.markdown)
+
+
+def test_uploaded_log_batch_isolation_exact_raw_context_and_offline_diagnosis(tmp_path, monkeypatch):
+    """Upload normal + anomalous microservice logs, verify exact raw_text, batch_id, isolated context, and offline diagnosis."""
+    from types import SimpleNamespace
+    from src.detection.monitoring_pipeline import (
+        EndToEndMonitoringPipeline,
+        get_uploaded_batch_audit_data,
+        process_log_file_in_batches,
+        save_uploaded_log_file,
+    )
+
+    monkeypatch.setattr("src.detection.monitoring_pipeline.BATCH_SUMMARY_FILE", tmp_path / "batch_summaries.jsonl")
+    monkeypatch.setattr("src.detection.monitoring_pipeline.get_reasoner", lambda: SimpleNamespace(is_connected=False))
+
+    ms_dir = Path(__file__).resolve().parents[1] / "models" / "microservice"
+    pipeline = EndToEndMonitoringPipeline(
+        model_dir=ms_dir,
+        incidents_path=tmp_path / "incidents.jsonl",
+        adaptation_log_path=tmp_path / "adaptation.jsonl",
+    )
+    # Seed prior unrelated event in pipeline.recent_logs to verify it never leaks into uploaded batch context
+    pipeline.recent_logs = ["2026-01-01T00:00:00Z INFO system-init: Historical prior session line"]
+
+    # Historical batch in persistence to ensure zero cross-batch contamination
+    hist_log_path, _, _ = save_uploaded_log_file(
+        "historical_old.log",
+        b"2026-12-10T01:00:00Z CRITICAL legacy-svc: OutOfMemoryError in legacy worker\n",
+        upload_dir=tmp_path / "uploads",
+    )
+    process_log_file_in_batches(pipeline, hist_log_path, batch_size=50, max_llm_calls=0)
+
+    normal_lines = [
+        "2026-12-11T10:00:01+00:00 [INFO] [api-gateway]: GET /api/v1/health status=200 duration=12ms",
+        "2026-12-11T10:00:02+00:00 [INFO] [api-gateway]: GET /api/v1/products status=200 duration=18ms",
+        "2026-12-11T10:00:03+00:00 [INFO] [db-service]: Database query completed duration=9ms",
+        "2026-12-11T10:00:04+00:00 [INFO] [worker-service]: Background job invoice_104 completed duration=45ms",
+    ]
+    anomaly_line = (
+        "2026-12-11T10:00:05+00:00 [CRITICAL] [db-pool]: HikariPool-1 - Connection is not available, "
+        "request timed out after 30001ms; OutOfMemoryError GC overhead limit exceeded"
+    )
+    all_lines = normal_lines + [anomaly_line]
+    raw_bytes = ("\n".join(all_lines) + "\n").encode("utf-8")
+
+    up_path, size_b, line_cnt = save_uploaded_log_file("mixed_upload.log", raw_bytes, upload_dir=tmp_path / "uploads")
+    assert line_cnt == len(all_lines)
+    assert size_b == len(raw_bytes)
+
+    summary = process_log_file_in_batches(pipeline, up_path, batch_size=2, max_llm_calls=0)
+    assert summary["processed_lines"] == len(all_lines)
+    assert summary["normal_events"] >= 1, "Expected normal lines to be classified independently from anomalies"
+    assert summary["anomalies_detected"] >= 1, "Expected injected fault line to be detected"
+    assert summary["anomalies_detected"] < summary["processed_lines"], "Must not flag 100% of mixed file as anomalous"
+
+    audit = get_uploaded_batch_audit_data(
+        summary["batch_id"],
+        incidents_path=tmp_path / "incidents.jsonl",
+        summaries_path=tmp_path / "batch_summaries.jsonl",
+        feedback_path=tmp_path / "feedback.jsonl",
+    )
+    assert audit["batch_id"] == summary["batch_id"]
+    assert audit["processed_lines"] == len(all_lines)
+    assert audit["detected_anomalies"] == summary["anomalies_detected"]
+
+    uploaded_set = set(all_lines)
+    for inc in audit["incidents"]:
+        assert inc.batch_id == summary["batch_id"]
+        assert inc.raw_text in uploaded_set
+        assert "legacy-svc" not in inc.raw_text
+        assert all(ctx in uploaded_set for ctx in inc.context_window), (
+            f"Context window leaked external lines: {inc.context_window}"
+        )
+        assert "system-init" not in " ".join(inc.context_window)
+        assert inc.diagnosis_status == "diagnosis_unavailable"
+        assert "(0/0)" not in inc.explanation
