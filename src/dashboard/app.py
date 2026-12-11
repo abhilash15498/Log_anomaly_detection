@@ -164,15 +164,28 @@ pipeline = st.session_state.e2e_pipeline
 persisted_incidents = load_persisted_incidents()
 adaptation_history = load_adaptation_history()
 
-# Section 1: Infrastructure Overview (KPIs)
-st.markdown("### 1. Infrastructure Overview")
+# Section 1: Infrastructure Overview (KPIs — strictly scoped to current run)
+st.markdown("### 1. Infrastructure Overview (Current Processing Run)")
 kpi_cols = st.columns(5)
+last_file_eval = st.session_state.get("last_file_eval")
+unique_hist_incidents = len({(i.batch_id or "", i.log_id) for i in persisted_incidents})
+
 if pipeline is not None:
-    anomaly_rate = (
-        (pipeline.anomalies_detected / pipeline.total_events * 100.0)
-        if pipeline.total_events > 0
-        else 0.0
-    )
+    if last_file_eval is not None:
+        run_total = int(last_file_eval["processed_lines"])
+        run_normal = int(last_file_eval["normal_events"])
+        run_anomalies = int(last_file_eval["anomalies_detected"])
+        run_batch_id = last_file_eval.get("batch_id")
+        run_incidents = len({i.log_id for i in persisted_incidents if i.batch_id == run_batch_id}) or run_anomalies
+        run_scope_label = f"File: `{last_file_eval.get('source_file', 'uploaded')}` (`{last_file_eval.get('run_id', 'N/A')}`)"
+    else:
+        run_total = int(pipeline.total_events)
+        run_normal = int(pipeline.normal_events)
+        run_anomalies = int(pipeline.anomalies_detected)
+        run_incidents = len({i.log_id for i in persisted_incidents if i.run_id == pipeline.run_id})
+        run_scope_label = f"Live Session (`{pipeline.run_id}`)"
+
+    anomaly_rate = (run_anomalies / run_total * 100.0) if run_total > 0 else 0.0
     prot_fpr = pipeline.current_protected_fpr()
     prot_fpr_str = f"{prot_fpr * 100:.2f}%" if prot_fpr is not None else "N/A"
     drift_status = (
@@ -180,22 +193,32 @@ if pipeline is not None:
         if (pipeline.last_drift_report and pipeline.last_drift_report.sustained_drift)
         else ("MONITORING" if pipeline.last_drift_report else "IDLE")
     )
-    accepted_cnt = pipeline.adaptation_controller.accepted_updates_count if pipeline.adaptation_controller else 0
-    rejected_cnt = sum(1 for r in adaptation_history if r.get("accepted") is False and r.get("status") != "rollback")
+    run_accepted_cnt = pipeline.adaptation_controller.accepted_updates_count if pipeline.adaptation_controller else 0
+    run_rejected_cnt = pipeline.adaptation_controller.rejected_updates_count if pipeline.adaptation_controller else 0
     llm_used = pipeline.llm_calls_used
 else:
+    run_total = 0
+    run_normal = 0
+    run_anomalies = 0
+    run_incidents = 0
+    run_scope_label = "Pipeline Offline"
     anomaly_rate = 0.0
     prot_fpr_str = "N/A"
     drift_status = "UNAVAILABLE"
-    accepted_cnt = 0
-    rejected_cnt = 0
+    run_accepted_cnt = 0
+    run_rejected_cnt = 0
     llm_used = 0
 
-kpi_cols[0].metric("Total Log Events", f"{pipeline.total_events if pipeline else 0:,}", delta=f"Normal: {pipeline.normal_events if pipeline else 0:,}", delta_color="off")
-kpi_cols[1].metric("Anomalies Detected", f"{pipeline.anomalies_detected if pipeline else 0:,}", delta=f"Rate: {anomaly_rate:.2f}%", delta_color="off")
-kpi_cols[2].metric("Active Incidents", f"{len(persisted_incidents):,}", delta=f"Protected FPR: {prot_fpr_str}", delta_color="off")
-kpi_cols[3].metric("Drift Status", drift_status, delta=f"Adapt: {accepted_cnt} acc / {rejected_cnt} rej", delta_color="off")
-kpi_cols[4].metric("LLM Diagnosis Calls", f"{llm_used:,}", delta="Budget-enforced", delta_color="off")
+kpi_cols[0].metric("Current-Run Log Events", f"{run_total:,}", delta=f"Normal: {run_normal:,}", delta_color="off")
+kpi_cols[1].metric("Current-Run Anomalies", f"{run_anomalies:,}", delta=f"Rate: {anomaly_rate:.2f}%", delta_color="off")
+kpi_cols[2].metric("Current-Run Incidents", f"{run_incidents:,}", delta=f"Protected FPR: {prot_fpr_str}", delta_color="off")
+kpi_cols[3].metric("Drift Status", drift_status, delta=f"Run Adapt: {run_accepted_cnt} acc / {run_rejected_cnt} rej", delta_color="off")
+kpi_cols[4].metric("LLM Diagnosis Calls", f"{llm_used:,}", delta="Current run budget", delta_color="off")
+
+st.caption(
+    f"**Active Scope:** {run_scope_label}  |  "
+    f"**Historical Stored Incidents (All Past Runs):** {unique_hist_incidents:,} unique ({len(persisted_incidents):,} total records)"
+)
 
 if st.session_state.get("pipeline_init_error"):
     st.warning(f"Monitoring pipeline initialization warning: {st.session_state.pipeline_init_error}")
@@ -456,6 +479,7 @@ with tab_observer:
                 )
             st.session_state["last_file_eval"] = {
                 "batch_id": summary["batch_id"],
+                "run_id": summary["run_id"],
                 "source_file": summary["source_file"],
                 "processed_lines": summary["processed_lines"],
                 "normal_events": summary["normal_events"],
@@ -713,7 +737,14 @@ with tab_ops:
                 st.rerun()
 
         if adaptation_history:
-            st.markdown("**Adaptation Audit Log (Accepted / Rejected / Rollbacks):**")
+            hist_acc = sum(1 for r in adaptation_history if r.get("accepted") is True)
+            hist_rej = sum(1 for r in adaptation_history if r.get("accepted") is False and r.get("status") != "rollback")
+            hist_rb = sum(1 for r in adaptation_history if r.get("status") == "rollback")
+            st.caption(
+                f"**Current-Run Adaptation:** {run_accepted_cnt} accepted / {run_rejected_cnt} rejected  |  "
+                f"**Cumulative Historical Adaptation (All Runs):** {hist_acc:,} accepted / {hist_rej:,} rejected / {hist_rb:,} rollbacks"
+            )
+            st.markdown("**Historical Adaptation Audit Log (Accepted / Rejected / Rollbacks):**")
             st.dataframe(pd.DataFrame(adaptation_history[-20:]), use_container_width=True, hide_index=True)
 
     st.markdown("---")

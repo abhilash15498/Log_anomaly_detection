@@ -3,6 +3,7 @@
 import json
 import logging
 import re
+import uuid
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -83,6 +84,7 @@ class PersistedIncident:
     admin_verdict: Optional[str] = None
     source_file: Optional[str] = None
     batch_id: Optional[str] = None
+    run_id: Optional[str] = None
     drift_window: Optional[int] = None
     drift_status: Optional[str] = None
 
@@ -254,6 +256,7 @@ class EndToEndMonitoringPipeline:
         self.normal_events: int = 0
         self.anomalies_detected: int = 0
         self.llm_calls_used: int = 0
+        self.run_id: str = f"run_{uuid.uuid4().hex[:8]}"
         self.recent_logs: List[str] = []
         self._window_gmm: List[float] = []
         self._window_oov: List[float] = []
@@ -269,14 +272,56 @@ class EndToEndMonitoringPipeline:
         max_protected_fpr: float,
     ) -> Optional[SafeAdaptationController]:
         try:
-            df = load_preprocessed(limit=400)
-            if df.empty or len(df) < 30:
-                return None
-            embs = np.stack(df["embedding"].values).astype(np.float64)
-            tpls = df["raw_text"].astype(str).tolist()
-            n = len(embs)
-            b_end = int(0.6 * n)
-            c_end = int(0.8 * n)
+            domain = str(self.cfg.get("domain", "hdfs"))
+            if domain == "microservice_target":
+                ds_path = PROJECT_ROOT / "experiments" / "target_domain_validation" / "microservice_dataset.jsonl"
+                if not ds_path.is_file():
+                    return None
+                rows_by_split: Dict[str, List[str]] = {"fit_normal": [], "cal_normal": [], "protected_normal": []}
+                with open(ds_path, "r", encoding="utf-8") as f:
+                    for line in f:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        row = json.loads(line)
+                        sp = row.get("split")
+                        if sp in rows_by_split and int(row.get("label", 0)) == 0:
+                            rows_by_split[sp].append(str(row["raw_text"]))
+                if (
+                    len(rows_by_split["fit_normal"]) < 10
+                    or len(rows_by_split["cal_normal"]) < 10
+                    or len(rows_by_split["protected_normal"]) < 10
+                ):
+                    return None
+                fit_tpls = rows_by_split["fit_normal"][:400]
+                cal_tpls = rows_by_split["cal_normal"][:200]
+                prot_tpls = rows_by_split["protected_normal"][:200]
+                base_embs = np.asarray(
+                    [self.vectorizer.encode_text(parse_log_line(t)["template"]) for t in fit_tpls],
+                    dtype=np.float64,
+                )
+                cal_embs = np.asarray(
+                    [self.vectorizer.encode_text(parse_log_line(t)["template"]) for t in cal_tpls],
+                    dtype=np.float64,
+                )
+                prot_embs = np.asarray(
+                    [self.vectorizer.encode_text(parse_log_line(t)["template"]) for t in prot_tpls],
+                    dtype=np.float64,
+                )
+                base_tpls = fit_tpls
+            else:
+                df = load_preprocessed(limit=400)
+                if df.empty or len(df) < 30:
+                    return None
+                embs = np.stack(df["embedding"].values).astype(np.float64)
+                tpls = df["raw_text"].astype(str).tolist()
+                n = len(embs)
+                b_end = int(0.6 * n)
+                c_end = int(0.8 * n)
+                base_embs, base_tpls = embs[:b_end], tpls[:b_end]
+                cal_embs, cal_tpls = embs[b_end:c_end], tpls[b_end:c_end]
+                prot_embs, prot_tpls = embs[c_end:], tpls[c_end:]
+
             adapt_cfg = dict(self.cfg)
             if "calibration_references" not in adapt_cfg and "calibration_scores" in adapt_cfg:
                 adapt_cfg["calibration_references"] = adapt_cfg["calibration_scores"]
@@ -284,12 +329,12 @@ class EndToEndMonitoringPipeline:
                 self.gmm,
                 self.oov,
                 adapt_cfg,
-                base_normal_features=embs[:b_end],
-                base_normal_templates=tpls[:b_end],
-                calibration_normal_features=embs[b_end:c_end],
-                calibration_normal_templates=tpls[b_end:c_end],
-                protected_normal_features=embs[c_end:],
-                protected_normal_templates=tpls[c_end:],
+                base_normal_features=base_embs,
+                base_normal_templates=base_tpls,
+                calibration_normal_features=cal_embs,
+                calibration_normal_templates=cal_tpls,
+                protected_normal_features=prot_embs,
+                protected_normal_templates=prot_tpls,
                 min_verified_samples=min_verified_samples,
                 max_protected_fpr=max_protected_fpr,
                 calibration_percentile=float(self.cfg.get("calibration_percentile", 95.0)),
@@ -303,11 +348,18 @@ class EndToEndMonitoringPipeline:
     def current_protected_fpr(self) -> Optional[float]:
         if self.adaptation_controller is None:
             return None
-        return self.adaptation_controller._evaluate_protected_fpr(
+        prot_feats = getattr(self.adaptation_controller, "protected_normal_features", None)
+        prot_tpls = getattr(self.adaptation_controller, "protected_normal_templates", None)
+        if prot_feats is None or prot_tpls is None or len(prot_feats) == 0 or len(prot_feats) != len(prot_tpls):
+            return None
+        fpr = self.adaptation_controller._evaluate_protected_fpr(
             self.adaptation_controller.active_gmm,
             self.adaptation_controller.active_oov,
             self.adaptation_controller.active_config,
         )
+        if not np.isfinite(fpr):
+            return None
+        return float(fpr)
 
     def _diagnose_under_budget(
         self,
@@ -464,6 +516,7 @@ class EndToEndMonitoringPipeline:
                 metrics=m_dict,
                 source_file=source_file,
                 batch_id=batch_id,
+                run_id=self.run_id,
                 drift_window=dr_now.window_index if dr_now else None,
                 drift_status=("SUSTAINED_DRIFT" if dr_now.sustained_drift else ("WINDOW_SHIFT" if dr_now.window_drifted else "STABLE")) if dr_now else "INITIAL",
             )
@@ -571,6 +624,10 @@ def process_log_file_in_batches(
     }
     already_persisted = batch_id in existing_batches
 
+    run_id = f"run_{uuid.uuid4().hex[:8]}"
+    prev_run_id = pipeline.run_id
+    pipeline.run_id = run_id
+
     tailer = IncrementalLogTailer(path)
     processed_lines = 0
     anomalies_detected = 0
@@ -652,12 +709,14 @@ def process_log_file_in_batches(
                 processing_errors += 1
     finally:
         pipeline.max_llm_calls = prev_max_llm
+        pipeline.run_id = prev_run_id
 
     elapsed = _time.perf_counter() - t0
     return {
         "file_path": str(path),
         "source_file": source_file,
         "batch_id": batch_id,
+        "run_id": run_id,
         "deduplicated": already_persisted,
         "total_lines": int(total_lines),
         "processed_lines": int(processed_lines),
