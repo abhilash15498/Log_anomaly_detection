@@ -408,20 +408,20 @@ with tab_observer:
                 ]
                 stream_ph.markdown("".join(rendered_batch), unsafe_allow_html=True)
                 if unseen_patterns:
-                    with unseen_ph.container():
-                        st.markdown("**Detected Unseen Log Patterns (OOV):**")
-                        st.dataframe(pd.DataFrame(unseen_patterns[-5:]), use_container_width=True, hide_index=True)
+                    unseen_ph.dataframe(pd.DataFrame(unseen_patterns[-5:]), use_container_width=True, hide_index=True)
+
+            def _sample_batch_metrics(n: int):
+                c = psutil.cpu_percent()
+                m = psutil.virtual_memory().percent
+                return [{"cpu_percent": c, "memory_percent": m} for _ in range(n)]
 
             summary = process_log_file_in_batches(
                 pipeline,
                 active_file_path,
-                batch_size=2000,
+                batch_size=1000,
                 total_lines=total_file_lines,
-                metrics_provider=(
-                    (lambda n: [{"cpu_percent": psutil.cpu_percent(), "memory_percent": psutil.virtual_memory().percent} for _ in range(n)])
-                    if sample_metrics
-                    else None
-                ),
+                max_llm_calls=3,
+                metrics_provider=_sample_batch_metrics if sample_metrics else None,
                 on_batch=_on_batch_progress,
             )
             rate_pct = (summary["anomalies_detected"] / max(1, summary["processed_lines"])) * 100.0

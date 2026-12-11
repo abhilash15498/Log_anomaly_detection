@@ -210,6 +210,7 @@ class EndToEndMonitoringPipeline:
         self.feedback_path = feedback_path
         self.llm_budget_fraction = float(llm_budget_fraction)
         self.llm_min_calls = int(llm_min_calls)
+        self.max_llm_calls: Optional[int] = None
         self.drift_window_size = int(drift_window_size)
 
         input_dim = self.gmm.input_dim_ or 384
@@ -310,6 +311,8 @@ class EndToEndMonitoringPipeline:
         metrics: Optional[Dict[str, float]],
     ) -> Dict[str, object]:
         budget_cap = max(self.llm_min_calls, int(self.llm_budget_fraction * max(self.total_events, 1)))
+        if self.max_llm_calls is not None:
+            budget_cap = min(budget_cap, self.max_llm_calls)
         if self.llm_calls_used >= budget_cap:
             return {
                 "diagnosis_status": "budget_deferred",
@@ -521,8 +524,9 @@ def process_log_file_in_batches(
     pipeline: EndToEndMonitoringPipeline,
     file_path: Path,
     *,
-    batch_size: int = 2000,
+    batch_size: int = 1000,
     total_lines: Optional[int] = None,
+    max_llm_calls: Optional[int] = 3,
     metrics_provider=None,
     on_batch=None,
 ) -> Dict[str, object]:
@@ -537,6 +541,10 @@ def process_log_file_in_batches(
         with open(path, "r", encoding="utf-8", errors="ignore") as f:
             total_lines = sum(1 for ln in f if ln.strip())
 
+    prev_max_llm = getattr(pipeline, "max_llm_calls", None)
+    if max_llm_calls is not None:
+        pipeline.max_llm_calls = pipeline.llm_calls_used + int(max_llm_calls)
+
     tailer = IncrementalLogTailer(path)
     processed_lines = 0
     anomalies_detected = 0
@@ -547,44 +555,47 @@ def process_log_file_in_batches(
     unseen_patterns: List[Dict[str, object]] = []
 
     t0 = _time.perf_counter()
-    while True:
-        batch = tailer.read_batch(max_lines=batch_size)
-        if not batch:
-            break
-        try:
-            metrics_batch = metrics_provider(len(batch)) if metrics_provider is not None else None
-            records = pipeline.process_events(batch, metrics_list=metrics_batch)
-            processed_lines += len(records)
-            for rec in records:
-                if rec.is_anomaly:
-                    anomalies_detected += 1
-                    if first_anomaly is None:
-                        first_anomaly = rec
-                else:
-                    normal_events += 1
-                if rec.unseen_template or rec.unseen_token_ratio > 0.0:
-                    if len(unseen_patterns) < 200:
-                        unseen_patterns.append(
-                            {
-                                "template": rec.template,
-                                "unseen_token_ratio": rec.unseen_token_ratio,
-                                "unseen_template": rec.unseen_template,
-                            }
-                        )
-            recent_logs = batch[-8:]
-            if on_batch is not None:
-                on_batch(
-                    processed_lines=processed_lines,
-                    total_lines=total_lines,
-                    remaining_lines=max(0, total_lines - processed_lines),
-                    anomalies_detected=anomalies_detected,
-                    last_record=records[-1] if records else None,
-                    recent_logs=recent_logs,
-                    unseen_patterns=unseen_patterns,
-                )
-        except Exception as exc:
-            logger.error("Batch processing error on %s: %s", path, exc)
-            processing_errors += 1
+    try:
+        while True:
+            batch = tailer.read_batch(max_lines=batch_size)
+            if not batch:
+                break
+            try:
+                metrics_batch = metrics_provider(len(batch)) if metrics_provider is not None else None
+                records = pipeline.process_events(batch, metrics_list=metrics_batch)
+                processed_lines += len(records)
+                for rec in records:
+                    if rec.is_anomaly:
+                        anomalies_detected += 1
+                        if first_anomaly is None:
+                            first_anomaly = rec
+                    else:
+                        normal_events += 1
+                    if rec.unseen_template or rec.unseen_token_ratio > 0.0:
+                        if len(unseen_patterns) < 200:
+                            unseen_patterns.append(
+                                {
+                                    "template": rec.template,
+                                    "unseen_token_ratio": rec.unseen_token_ratio,
+                                    "unseen_template": rec.unseen_template,
+                                }
+                            )
+                recent_logs = batch[-8:]
+                if on_batch is not None:
+                    on_batch(
+                        processed_lines=processed_lines,
+                        total_lines=total_lines,
+                        remaining_lines=max(0, total_lines - processed_lines),
+                        anomalies_detected=anomalies_detected,
+                        last_record=records[-1] if records else None,
+                        recent_logs=recent_logs,
+                        unseen_patterns=unseen_patterns,
+                    )
+            except Exception as exc:
+                logger.error("Batch processing error on %s: %s", path, exc)
+                processing_errors += 1
+    finally:
+        pipeline.max_llm_calls = prev_max_llm
 
     elapsed = _time.perf_counter() - t0
     return {
