@@ -38,6 +38,7 @@ if (
     not hasattr(_mp_mod, "process_log_file_in_batches")
     or not hasattr(_mp_mod, "save_uploaded_log_file")
     or not hasattr(_mp_mod, "evaluate_predictions_against_labels_csv")
+    or "run_id" not in getattr(_mp_mod.PersistedIncident, "__dataclass_fields__", {})
     or "max_llm_calls" not in inspect.signature(_mp_mod.process_log_file_in_batches).parameters
 ):
     importlib.reload(_mp_mod)
@@ -151,6 +152,7 @@ selected_model_dir = _ms_dir if "Microservice" in selected_domain else None
 if (
     "e2e_pipeline" not in st.session_state
     or st.session_state.get("active_domain") != selected_domain
+    or (st.session_state.e2e_pipeline is not None and not hasattr(st.session_state.e2e_pipeline, "run_id"))
 ):
     try:
         st.session_state.e2e_pipeline = EndToEndMonitoringPipeline(model_dir=selected_model_dir)
@@ -182,7 +184,7 @@ if pipeline is not None:
         run_total = int(pipeline.total_events)
         run_normal = int(pipeline.normal_events)
         run_anomalies = int(pipeline.anomalies_detected)
-        run_incidents = len({i.log_id for i in persisted_incidents if i.run_id == pipeline.run_id})
+        run_incidents = len({i.log_id for i in persisted_incidents if getattr(i, "run_id", None) == getattr(pipeline, "run_id", None)})
         run_scope_label = f"Live Session (`{pipeline.run_id}`)"
 
     anomaly_rate = (run_anomalies / run_total * 100.0) if run_total > 0 else 0.0
