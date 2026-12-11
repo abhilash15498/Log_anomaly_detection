@@ -2,10 +2,11 @@
 
 import json
 import logging
+import re
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -26,6 +27,34 @@ logger = logging.getLogger(__name__)
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 INCIDENTS_FILE = PROJECT_ROOT / "data" / "processed" / "incidents.jsonl"
 ADAPTATION_LOG_FILE = PROJECT_ROOT / "data" / "processed" / "adaptation_history.jsonl"
+UPLOAD_DIR = PROJECT_ROOT / "data" / "raw" / "uploads"
+ALLOWED_UPLOAD_EXTENSIONS = {".log", ".txt"}
+
+
+def save_uploaded_log_file(
+    filename: str,
+    content: bytes,
+    upload_dir: Path = UPLOAD_DIR,
+) -> Tuple[Path, int, int]:
+    """Validate and persist an uploaded .log/.txt file; return (path, size_bytes, non_empty_lines)."""
+    if not filename or not filename.strip():
+        raise ValueError("Uploaded filename cannot be empty")
+    raw_name = Path(filename).name
+    ext = Path(raw_name).suffix.lower()
+    if ext not in ALLOWED_UPLOAD_EXTENSIONS:
+        raise ValueError(f"Unsupported file extension {ext!r}; only .log and .txt files are supported")
+    if content is None:
+        raise ValueError("Uploaded file content cannot be None")
+
+    safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", raw_name)
+    upload_dir = Path(upload_dir)
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    dest_path = upload_dir / safe_name
+
+    text = content.decode("utf-8", errors="replace")
+    dest_path.write_text(text, encoding="utf-8")
+    non_empty_lines = sum(1 for ln in text.splitlines() if ln.strip())
+    return dest_path, len(content), non_empty_lines
 
 
 @dataclass
@@ -69,6 +98,10 @@ class IncrementalLogTailer:
             self.byte_offset = self.file_path.stat().st_size
 
     def read_new_lines(self) -> List[str]:
+        return self.read_batch(max_lines=0)
+
+    def read_batch(self, max_lines: int = 2000) -> List[str]:
+        """Read up to ``max_lines`` non-empty lines (0 = all remaining lines) in chronological order."""
         if not self.file_path.is_file():
             logger.warning("Monitored log file not found: %s", self.file_path)
             return []
@@ -77,9 +110,19 @@ class IncrementalLogTailer:
             if size < self.byte_offset:
                 # File was truncated/rotated; reset offset
                 self.byte_offset = 0
+            lines: List[str] = []
             with open(self.file_path, "r", encoding="utf-8", errors="ignore") as f:
                 f.seek(self.byte_offset)
-                lines = [ln.strip() for ln in f.readlines() if ln.strip()]
+                if max_lines <= 0:
+                    lines = [ln.strip() for ln in f.readlines() if ln.strip()]
+                else:
+                    while len(lines) < max_lines:
+                        raw = f.readline()
+                        if not raw:
+                            break
+                        stripped = raw.strip()
+                        if stripped:
+                            lines.append(stripped)
                 self.byte_offset = f.tell()
             return lines
         except OSError as exc:
@@ -107,6 +150,15 @@ def append_persisted_incident(incident: PersistedIncident, path: Path = INCIDENT
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "a", encoding="utf-8") as f:
         f.write(json.dumps(asdict(incident)) + "\n")
+
+
+def append_persisted_incidents_batch(incidents: Sequence[PersistedIncident], path: Path = INCIDENTS_FILE) -> None:
+    if not incidents:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as f:
+        for inc in incidents:
+            f.write(json.dumps(asdict(inc)) + "\n")
 
 
 def load_adaptation_history(path: Path = ADAPTATION_LOG_FILE) -> List[Dict[str, object]]:
@@ -398,8 +450,6 @@ class EndToEndMonitoringPipeline:
                 metrics=m_dict,
             )
             processed_records.append(rec)
-            if rec.is_anomaly:
-                append_persisted_incident(rec, path=self.incidents_path)
 
             # Update drift window
             self._window_gmm.append(detail.gmm_calibrated_score)
@@ -418,6 +468,10 @@ class EndToEndMonitoringPipeline:
                         outcome = self.adaptation_controller.propose_recalibration(drift_proposed=True)
                         self.last_adaptation_outcome = outcome
                         append_adaptation_history(outcome, path=self.adaptation_log_path)
+
+        anomaly_records = [r for r in processed_records if r.is_anomaly]
+        if anomaly_records:
+            append_persisted_incidents_batch(anomaly_records, path=self.incidents_path)
 
         return processed_records
 
@@ -461,3 +515,88 @@ class EndToEndMonitoringPipeline:
             self.last_adaptation_outcome = outcome
             append_adaptation_history(outcome, path=self.adaptation_log_path)
         return ok
+
+
+def process_log_file_in_batches(
+    pipeline: EndToEndMonitoringPipeline,
+    file_path: Path,
+    *,
+    batch_size: int = 2000,
+    total_lines: Optional[int] = None,
+    metrics_provider=None,
+    on_batch=None,
+) -> Dict[str, object]:
+    """Read an entire log file from byte 0 in chronological batches and run EndToEndMonitoringPipeline."""
+    import time as _time
+
+    path = Path(file_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"Log file not found: {path}")
+
+    if total_lines is None:
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            total_lines = sum(1 for ln in f if ln.strip())
+
+    tailer = IncrementalLogTailer(path)
+    processed_lines = 0
+    anomalies_detected = 0
+    normal_events = 0
+    processing_errors = 0
+    first_anomaly: Optional[PersistedIncident] = None
+    recent_logs: List[str] = []
+    unseen_patterns: List[Dict[str, object]] = []
+
+    t0 = _time.perf_counter()
+    while True:
+        batch = tailer.read_batch(max_lines=batch_size)
+        if not batch:
+            break
+        try:
+            metrics_batch = metrics_provider(len(batch)) if metrics_provider is not None else None
+            records = pipeline.process_events(batch, metrics_list=metrics_batch)
+            processed_lines += len(records)
+            for rec in records:
+                if rec.is_anomaly:
+                    anomalies_detected += 1
+                    if first_anomaly is None:
+                        first_anomaly = rec
+                else:
+                    normal_events += 1
+                if rec.unseen_template or rec.unseen_token_ratio > 0.0:
+                    if len(unseen_patterns) < 200:
+                        unseen_patterns.append(
+                            {
+                                "template": rec.template,
+                                "unseen_token_ratio": rec.unseen_token_ratio,
+                                "unseen_template": rec.unseen_template,
+                            }
+                        )
+            recent_logs = batch[-8:]
+            if on_batch is not None:
+                on_batch(
+                    processed_lines=processed_lines,
+                    total_lines=total_lines,
+                    remaining_lines=max(0, total_lines - processed_lines),
+                    anomalies_detected=anomalies_detected,
+                    last_record=records[-1] if records else None,
+                    recent_logs=recent_logs,
+                    unseen_patterns=unseen_patterns,
+                )
+        except Exception as exc:
+            logger.error("Batch processing error on %s: %s", path, exc)
+            processing_errors += 1
+
+    elapsed = _time.perf_counter() - t0
+    return {
+        "file_path": str(path),
+        "total_lines": int(total_lines),
+        "processed_lines": int(processed_lines),
+        "remaining_lines": max(0, int(total_lines) - int(processed_lines)),
+        "anomalies_detected": int(anomalies_detected),
+        "normal_events": int(normal_events),
+        "processing_errors": int(processing_errors),
+        "elapsed_seconds": round(elapsed, 3),
+        "first_anomaly": first_anomaly,
+        "recent_logs": recent_logs,
+        "unseen_patterns": unseen_patterns,
+    }

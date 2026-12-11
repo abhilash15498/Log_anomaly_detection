@@ -35,6 +35,8 @@ from src.detection.monitoring_pipeline import (
     IncrementalLogTailer,
     load_adaptation_history,
     load_persisted_incidents,
+    process_log_file_in_batches,
+    save_uploaded_log_file,
 )
 from src.ingestion.fault_injector import generate_log_event
 from src.llm.diagnose import diagnose_anomaly
@@ -214,16 +216,61 @@ with tab_observer:
     with col_src1:
         stream_mode = st.radio(
             "Telemetry Stream Source:",
-            ["⚡ Live Production Cluster Stream (Real-Time Service Emitter)", "📁 Tail Monitored Log File"],
+            ["⚡ Live Production Cluster Stream (Real-Time Service Emitter)", "📁 Upload / Monitor Log File"],
             horizontal=True,
         )
-        if "Tail Monitored" in stream_mode:
-            target_path_input = st.text_input("Target Log File (Relative or Absolute):", value=default_log_rel)
-            active_file_path = (
-                Path(target_path_input)
-                if Path(target_path_input).is_absolute()
-                else (PROJECT_ROOT / target_path_input)
+        file_process_mode = "Process Entire File"
+        uploaded_meta = None
+        if "Upload / Monitor" in stream_mode:
+            uploaded_file = st.file_uploader(
+                "Browse / Upload Log File (.log, .txt)",
+                type=["log", "txt"],
+                accept_multiple_files=False,
             )
+            file_process_mode = st.radio(
+                "File Processing Mode:",
+                ["Process Entire File", "Follow New Entries"],
+                horizontal=True,
+            )
+            if uploaded_file is not None:
+                cache_key = (uploaded_file.name, uploaded_file.size)
+                if st.session_state.get("_uploaded_log_key") != cache_key:
+                    try:
+                        saved_p, sz_bytes, n_lines = save_uploaded_log_file(
+                            uploaded_file.name, uploaded_file.getvalue()
+                        )
+                        st.session_state["_uploaded_log_key"] = cache_key
+                        st.session_state["_uploaded_log_meta"] = {
+                            "path": str(saved_p),
+                            "name": uploaded_file.name,
+                            "size_bytes": sz_bytes,
+                            "total_lines": n_lines,
+                        }
+                    except Exception as exc:
+                        st.error(f"Failed to load uploaded file: {exc}")
+                uploaded_meta = st.session_state.get("_uploaded_log_meta")
+                if uploaded_meta:
+                    size_mb = uploaded_meta["size_bytes"] / (1024 * 1024)
+                    size_lbl = f"{size_mb:.2f} MB" if size_mb >= 1.0 else f"{uploaded_meta['size_bytes'] / 1024:.1f} KB"
+                    st.info(
+                        f"**File:** `{uploaded_meta['name']}` | "
+                        f"**Size:** {size_lbl} ({uploaded_meta['size_bytes']:,} B) | "
+                        f"**Total Lines:** {uploaded_meta['total_lines']:,}"
+                    )
+                    active_file_path = Path(uploaded_meta["path"])
+                else:
+                    active_file_path = default_log_abs
+            else:
+                active_file_path = default_log_abs
+
+            if file_process_mode == "Follow New Entries":
+                fallback_val = str(active_file_path) if uploaded_meta else default_log_rel
+                target_path_input = st.text_input("Persistent Local Log File Path:", value=fallback_val)
+                active_file_path = (
+                    Path(target_path_input)
+                    if Path(target_path_input).is_absolute()
+                    else (PROJECT_ROOT / target_path_input)
+                )
         else:
             active_file_path = default_log_abs
 
@@ -259,7 +306,7 @@ with tab_observer:
     if clear_btn:
         with open(default_log_abs, "w", encoding="utf-8") as f:
             f.write("2026-11-17 12:00:00 [INFO] [system-init]: Infrastructure log monitor initialized.\n")
-        if "Tail Monitored" in stream_mode and active_file_path != default_log_abs and active_file_path.exists():
+        if "Upload / Monitor" in stream_mode and active_file_path != default_log_abs and active_file_path.exists():
             with open(active_file_path, "w", encoding="utf-8") as f:
                 f.write("2026-11-17 12:00:00 [INFO] [system-init]: Infrastructure log monitor initialized.\n")
         st.session_state["reset_confirmed"] = True
@@ -299,115 +346,198 @@ with tab_observer:
             st.stop()
 
         tailer = None
-        if "Tail Monitored" in stream_mode:
-            tailer = IncrementalLogTailer(active_file_path)
-            if active_file_path.exists():
-                with open(active_file_path, "r", encoding="utf-8", errors="ignore") as f:
-                    initial_lines = [l.strip() for l in f.readlines() if l.strip()]
-                tailer.seek_to_end()
-                recent_logs = initial_lines[-5:] if initial_lines else ["2026-11-17 12:00:00 [INFO] [system-init]: Baseline operational."]
-            else:
-                recent_logs = []
-        else:
-            recent_logs = []
-
         anomaly_detected = False
         target_incident = None
         unseen_patterns = []
 
-        progress_bar = st.progress(0)
-        total_ticks = 15
+        if "Upload / Monitor" in stream_mode and file_process_mode == "Process Entire File":
+            if not active_file_path.is_file():
+                st.error("Please upload a `.log` or `.txt` file first.")
+                st.stop()
+            total_file_lines = (
+                uploaded_meta["total_lines"]
+                if (uploaded_meta and Path(uploaded_meta["path"]) == active_file_path)
+                else sum(1 for ln in active_file_path.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip())
+            )
+            if total_file_lines == 0:
+                st.warning("The selected log file is empty (0 non-empty lines).")
+                st.stop()
 
-        for tick in range(total_ticks):
-            progress_bar.progress((tick + 1) / total_ticks)
+            progress_bar = st.progress(0.0)
+            progress_status = st.empty()
 
-            cpu_now = psutil.cpu_percent()
-            ram_now = psutil.virtual_memory().percent
-            live_cpu_ph.metric("Host CPU", f"{cpu_now:.1f}%")
-            live_ram_ph.metric("Host RAM", f"{ram_now:.1f}%")
-
-            new_events = []
-
-            if "Live Production Cluster" in stream_mode:
-                if auto_inject != "NONE" and 5 <= tick < 10:
-                    idx_fault = tick - 5
-                    ev = generate_log_event(fault_type=auto_inject, fault_index=idx_fault)
-                else:
-                    ev = generate_log_event()
-                curr_line = ev["raw_text"]
-                with open(default_log_abs, "a", encoding="utf-8") as f:
-                    f.write(f"{curr_line}\n")
-                new_events.append(curr_line)
-            else:
-                if tailer is not None:
-                    new_events = tailer.read_new_lines()
-
-            if new_events:
-                metrics_batch = (
-                    [{"cpu_percent": cpu_now, "memory_percent": ram_now} for _ in new_events]
-                    if sample_metrics
-                    else None
+            def _on_batch_progress(
+                *,
+                processed_lines: int,
+                total_lines: int,
+                remaining_lines: int,
+                anomalies_detected: int,
+                last_record,
+                recent_logs: list,
+                unseen_patterns: list,
+            ) -> None:
+                frac = min(1.0, processed_lines / max(1, total_lines))
+                progress_bar.progress(frac)
+                progress_status.info(
+                    f"**Processed:** {processed_lines:,} / {total_lines:,} lines  |  "
+                    f"**Remaining:** {remaining_lines:,}  |  "
+                    f"**Anomalies Detected:** {anomalies_detected:,}"
                 )
-                records = pipeline.process_events(new_events, metrics_list=metrics_batch)
-                created_incidents = [r for r in records if r.is_anomaly]
-
-                for curr_line, rec in zip(new_events, records):
-                    recent_logs.append(curr_line)
-                    live_gmm_ph.metric(
-                        "GMM Score",
-                        f"{rec.gmm_score:.3f}",
-                        delta=f"disagree {rec.disagreement_score:.3f}",
-                        delta_color="off",
-                    )
-                    live_oov_ph.metric(
-                        "OOV Score",
-                        f"{rec.oov_score:.3f}",
-                        delta=f"unseen_tok {rec.unseen_token_ratio:.2f}",
-                        delta_color="off",
-                    )
+                live_cpu_ph.metric("Host CPU", f"{psutil.cpu_percent():.1f}%")
+                live_ram_ph.metric("Host RAM", f"{psutil.virtual_memory().percent:.1f}%")
+                if last_record is not None:
+                    live_gmm_ph.metric("GMM Score", f"{last_record.gmm_score:.3f}", delta=f"disagree {last_record.disagreement_score:.3f}", delta_color="off")
+                    live_oov_ph.metric("OOV Score", f"{last_record.oov_score:.3f}", delta=f"unseen_tok {last_record.unseen_token_ratio:.2f}", delta_color="off")
                     live_hybrid_ph.metric(
                         "GMM + OOV",
-                        f"{rec.combined_score:.3f}",
-                        delta=f"thr {rec.threshold:.3f} | {'ANOMALY' if rec.is_anomaly else 'NORMAL'}",
+                        f"{last_record.combined_score:.3f}",
+                        delta=f"thr {last_record.threshold:.3f} | {'ANOMALY' if last_record.is_anomaly else 'NORMAL'}",
                         delta_color="off",
                     )
+                rendered_batch = [
+                    f"<div class='log-row log-anomaly'>🚨 <b>[FILE LINE]</b> {ln}</div>"
+                    if any(k in ln.lower() for k in ["outofmemory", "hikaripool", "nullpointer", "panic", "deadlock", "error", "critical"])
+                    else f"<div class='log-row log-normal'>🟢 [FILE LINE] {ln}</div>"
+                    for ln in recent_logs[-8:]
+                ]
+                stream_ph.markdown("".join(rendered_batch), unsafe_allow_html=True)
+                if unseen_patterns:
+                    with unseen_ph.container():
+                        st.markdown("**Detected Unseen Log Patterns (OOV):**")
+                        st.dataframe(pd.DataFrame(unseen_patterns[-5:]), use_container_width=True, hide_index=True)
 
-                    if rec.unseen_template or rec.unseen_token_ratio > 0.0:
-                        unseen_patterns.append({
-                            "template": rec.template,
-                            "unseen_token_ratio": rec.unseen_token_ratio,
-                            "unseen_template": rec.unseen_template,
-                        })
-
-                if created_incidents and not anomaly_detected:
-                    anomaly_detected = True
-                    first_inc = created_incidents[0]
-                    target_incident = {
-                        "incident": first_inc,
-                        "line": first_inc.raw_text,
-                        "context": recent_logs[-5:] if len(recent_logs) >= 5 else recent_logs,
-                    }
-
-            rendered = []
-            for r_line in recent_logs[-8:]:
-                if any(k in r_line.lower() for k in ["outofmemory", "hikaripool", "nullpointer", "panic", "deadlock", "error", "critical"]):
-                    rendered.append(f"<div class='log-row log-anomaly'>🚨 <b>[LIVE ANOMALY INTERCEPTED]</b> {r_line}</div>")
+            summary = process_log_file_in_batches(
+                pipeline,
+                active_file_path,
+                batch_size=2000,
+                total_lines=total_file_lines,
+                metrics_provider=(
+                    (lambda n: [{"cpu_percent": psutil.cpu_percent(), "memory_percent": psutil.virtual_memory().percent} for _ in range(n)])
+                    if sample_metrics
+                    else None
+                ),
+                on_batch=_on_batch_progress,
+            )
+            rate_pct = (summary["anomalies_detected"] / max(1, summary["processed_lines"])) * 100.0
+            st.success(
+                f"File processing complete: **{summary['processed_lines']:,}** / **{summary['total_lines']:,}** lines processed "
+                f"in **{summary['elapsed_seconds']}s** | **Anomalies Detected:** {summary['anomalies_detected']:,} ({rate_pct:.2f}%) | "
+                f"**Processing Errors:** {summary['processing_errors']}"
+            )
+            if summary["first_anomaly"] is not None:
+                anomaly_detected = True
+                inc0 = summary["first_anomaly"]
+                target_incident = {
+                    "incident": inc0,
+                    "line": inc0.raw_text,
+                    "context": inc0.context_window,
+                }
+        else:
+            if "Upload / Monitor" in stream_mode:
+                tailer = IncrementalLogTailer(active_file_path)
+                if active_file_path.exists():
+                    with open(active_file_path, "r", encoding="utf-8", errors="ignore") as f:
+                        initial_lines = [l.strip() for l in f.readlines() if l.strip()]
+                    tailer.seek_to_end()
+                    recent_logs = initial_lines[-5:] if initial_lines else ["2026-11-17 12:00:00 [INFO] [system-init]: Baseline operational."]
                 else:
-                    rendered.append(f"<div class='log-row log-normal'>🟢 [LIVE LOG STREAM] {r_line}</div>")
+                    recent_logs = []
+            else:
+                recent_logs = []
 
-            if "Tail Monitored" in stream_mode and not new_events and tick > 0:
-                rendered.append(
-                    "<div class='log-row' style='background:#111827;color:#6B7280;font-style:italic;'>"
-                    "⏳ [OBSERVER IDLE] Waiting for external service to append new events...</div>"
-                )
+            progress_bar = st.progress(0)
+            total_ticks = 15
 
-            stream_ph.markdown("".join(rendered), unsafe_allow_html=True)
-            if unseen_patterns:
-                with unseen_ph.container():
-                    st.markdown("**Detected Unseen Log Patterns (OOV):**")
-                    st.dataframe(pd.DataFrame(unseen_patterns[-5:]), use_container_width=True, hide_index=True)
+            for tick in range(total_ticks):
+                progress_bar.progress((tick + 1) / total_ticks)
 
-            time.sleep(sleep_interval)
+                cpu_now = psutil.cpu_percent()
+                ram_now = psutil.virtual_memory().percent
+                live_cpu_ph.metric("Host CPU", f"{cpu_now:.1f}%")
+                live_ram_ph.metric("Host RAM", f"{ram_now:.1f}%")
+
+                new_events = []
+
+                if "Live Production Cluster" in stream_mode:
+                    if auto_inject != "NONE" and 5 <= tick < 10:
+                        idx_fault = tick - 5
+                        ev = generate_log_event(fault_type=auto_inject, fault_index=idx_fault)
+                    else:
+                        ev = generate_log_event()
+                    curr_line = ev["raw_text"]
+                    with open(default_log_abs, "a", encoding="utf-8") as f:
+                        f.write(f"{curr_line}\n")
+                    new_events.append(curr_line)
+                else:
+                    if tailer is not None:
+                        new_events = tailer.read_new_lines()
+
+                if new_events:
+                    metrics_batch = (
+                        [{"cpu_percent": cpu_now, "memory_percent": ram_now} for _ in new_events]
+                        if sample_metrics
+                        else None
+                    )
+                    records = pipeline.process_events(new_events, metrics_list=metrics_batch)
+                    created_incidents = [r for r in records if r.is_anomaly]
+
+                    for curr_line, rec in zip(new_events, records):
+                        recent_logs.append(curr_line)
+                        live_gmm_ph.metric(
+                            "GMM Score",
+                            f"{rec.gmm_score:.3f}",
+                            delta=f"disagree {rec.disagreement_score:.3f}",
+                            delta_color="off",
+                        )
+                        live_oov_ph.metric(
+                            "OOV Score",
+                            f"{rec.oov_score:.3f}",
+                            delta=f"unseen_tok {rec.unseen_token_ratio:.2f}",
+                            delta_color="off",
+                        )
+                        live_hybrid_ph.metric(
+                            "GMM + OOV",
+                            f"{rec.combined_score:.3f}",
+                            delta=f"thr {rec.threshold:.3f} | {'ANOMALY' if rec.is_anomaly else 'NORMAL'}",
+                            delta_color="off",
+                        )
+
+                        if rec.unseen_template or rec.unseen_token_ratio > 0.0:
+                            unseen_patterns.append({
+                                "template": rec.template,
+                                "unseen_token_ratio": rec.unseen_token_ratio,
+                                "unseen_template": rec.unseen_template,
+                            })
+
+                    if created_incidents and not anomaly_detected:
+                        anomaly_detected = True
+                        first_inc = created_incidents[0]
+                        target_incident = {
+                            "incident": first_inc,
+                            "line": first_inc.raw_text,
+                            "context": recent_logs[-5:] if len(recent_logs) >= 5 else recent_logs,
+                        }
+
+                rendered = []
+                for r_line in recent_logs[-8:]:
+                    if any(k in r_line.lower() for k in ["outofmemory", "hikaripool", "nullpointer", "panic", "deadlock", "error", "critical"]):
+                        rendered.append(f"<div class='log-row log-anomaly'>🚨 <b>[LIVE ANOMALY INTERCEPTED]</b> {r_line}</div>")
+                    else:
+                        rendered.append(f"<div class='log-row log-normal'>🟢 [LIVE LOG STREAM] {r_line}</div>")
+
+                if "Upload / Monitor" in stream_mode and not new_events and tick > 0:
+                    rendered.append(
+                        "<div class='log-row' style='background:#111827;color:#6B7280;font-style:italic;'>"
+                        "⏳ [OBSERVER IDLE] Waiting for external service to append new events...</div>"
+                    )
+
+                stream_ph.markdown("".join(rendered), unsafe_allow_html=True)
+                if unseen_patterns:
+                    with unseen_ph.container():
+                        st.markdown("**Detected Unseen Log Patterns (OOV):**")
+                        st.dataframe(pd.DataFrame(unseen_patterns[-5:]), use_container_width=True, hide_index=True)
+
+                time.sleep(sleep_interval)
 
         if anomaly_detected and target_incident:
             inc = target_incident["incident"]

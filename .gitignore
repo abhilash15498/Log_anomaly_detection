@@ -27,6 +27,7 @@ HDFS_v1/preprocessed/preprocessed_logs.jsonl
 HDFS_v1/preprocessed/sequence_matrix.csv
 
 # Multi-dataset raw & large processed/model artifacts
+data/raw/uploads/
 data/raw/BGL/
 data/raw/OpenStack/
 data/raw/Hadoop/
