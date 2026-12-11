@@ -193,3 +193,53 @@ def test_uploaded_log_batch_isolation_exact_raw_context_and_offline_diagnosis(tm
         assert "system-init" not in " ".join(inc.context_window)
         assert inc.diagnosis_status == "diagnosis_unavailable"
         assert "(0/0)" not in inc.explanation
+
+
+def test_microservice_scoring_non_saturation_math_and_diagnostics(tmp_path):
+    """Verify GMM/OOV/Hybrid/Disagreement math, non-1.000 saturation on varied logs, and raw diagnostic fields."""
+    from src.detection.monitoring_pipeline import EndToEndMonitoringPipeline
+
+    ms_dir = Path(__file__).resolve().parents[1] / "models" / "microservice"
+    pipeline = EndToEndMonitoringPipeline(
+        model_dir=ms_dir,
+        incidents_path=tmp_path / "incidents.jsonl",
+        adaptation_log_path=tmp_path / "adaptation.jsonl",
+    )
+
+    test_lines = [
+        # Known normal template (low severity, known tokens)
+        "2026-12-11T10:00:01+00:00 [INFO] [api-gateway]: GET /api/v1/health status=200 duration=12ms",
+        # Known template with different pattern/service
+        "2026-12-11T10:00:02+00:00 [INFO] [db-service]: Database query completed duration=9ms",
+        # Known-template with unseen/rare token variation
+        "2026-12-11T10:00:03+00:00 [WARN] [datanode-3]: Receiving block blk_999111 src: /10.0.1.12:4321 dest: /10.0.1.20:50010",
+        # Unseen-template anomalous fault (OOM + DB starvation)
+        "2026-12-11T10:00:04+00:00 [CRITICAL] [db-pool]: HikariPool-1 - Connection is not available, OutOfMemoryError",
+    ]
+    records = pipeline.process_events(test_lines, persist_anomalies=False)
+    assert len(records) == 4
+
+    # Normal logs must not saturate at 1.000
+    assert not records[0].is_anomaly
+    assert not records[1].is_anomaly
+    assert records[0].gmm_score < 1.0 and records[0].oov_score < 1.0 and records[0].combined_score < 1.0
+    assert records[1].gmm_score < 1.0 and records[1].oov_score < 1.0 and records[1].combined_score < 1.0
+
+    # Anomalous unseen-template log must be flagged
+    assert records[3].is_anomaly
+    assert records[3].unseen_template is True
+
+    # Verify distinct scores across varied severity/feature patterns
+    unique_combined = {r.combined_score for r in records}
+    assert len(unique_combined) >= 3, f"Expected distinct hybrid scores, got {unique_combined}"
+
+    # Verify exact hybrid math, disagreement, and raw diagnostic fields
+    for r in records:
+        assert r.gmm_raw_score is not None
+        assert r.oov_raw_score is not None
+        assert r.gmm_weight is not None and r.oov_weight is not None
+        assert abs((r.gmm_weight + r.oov_weight) - 1.0) <= 1e-3
+        expected_hybrid = r.gmm_weight * r.gmm_score + r.oov_weight * r.oov_score
+        assert abs(r.combined_score - expected_hybrid) <= 5e-4
+        expected_disagree = abs(r.gmm_score - r.oov_score)
+        assert abs(r.disagreement_score - expected_disagree) <= 5e-4

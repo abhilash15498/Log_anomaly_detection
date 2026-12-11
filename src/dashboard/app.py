@@ -428,19 +428,19 @@ with tab_observer:
                 live_cpu_ph.metric("Host CPU", f"{psutil.cpu_percent():.1f}%")
                 live_ram_ph.metric("Host RAM", f"{psutil.virtual_memory().percent:.1f}%")
                 if last_record is not None:
-                    live_gmm_ph.metric("GMM Score", f"{last_record.gmm_score:.3f}", delta=f"disagree {last_record.disagreement_score:.3f}", delta_color="off")
-                    live_oov_ph.metric("OOV Score", f"{last_record.oov_score:.3f}", delta=f"unseen_tok {last_record.unseen_token_ratio:.2f}", delta_color="off")
+                    live_gmm_ph.metric("GMM Score", f"{last_record.gmm_score:.4f}", delta=f"disagree {last_record.disagreement_score:.4f}", delta_color="off")
+                    live_oov_ph.metric("OOV Score", f"{last_record.oov_score:.4f}", delta=f"unseen_tok {last_record.unseen_token_ratio:.4f}", delta_color="off")
                     live_hybrid_ph.metric(
                         "GMM + OOV",
-                        f"{last_record.combined_score:.3f}",
-                        delta=f"thr {last_record.threshold:.3f} | {'ANOMALY' if last_record.is_anomaly else 'NORMAL'}",
+                        f"{last_record.combined_score:.4f}",
+                        delta=f"thr {last_record.threshold:.4f} | {'ANOMALY' if last_record.is_anomaly else 'NORMAL'}",
                         delta_color="off",
                     )
                 recs_to_show = recent_records or []
                 rendered_batch = [
-                    f"<div class='log-row log-anomaly'>🚨 <b>[ANOMALY | {r.severity.upper()}]</b> [{r.timestamp[:19]}] [{r.source}] {r.raw_text} (score={r.combined_score:.3f})</div>"
+                    f"<div class='log-row log-anomaly'>🚨 <b>[ANOMALY | {r.severity.upper()}]</b> [{r.timestamp[:19]}] [{r.source}] {r.raw_text} (score={r.combined_score:.4f})</div>"
                     if r.is_anomaly
-                    else f"<div class='log-row log-normal'>🟢 <b>[NORMAL]</b> [{r.timestamp[:19]}] [{r.source}] {r.raw_text} (score={r.combined_score:.3f})</div>"
+                    else f"<div class='log-row log-normal'>🟢 <b>[NORMAL]</b> [{r.timestamp[:19]}] [{r.source}] {r.raw_text} (score={r.combined_score:.4f})</div>"
                     for r in recs_to_show[-8:]
                 ]
                 if rendered_batch:
@@ -874,10 +874,10 @@ def _render_uploaded_audit_view(pipeline_obj) -> None:
             {
                 "Incident ID": i.log_id,
                 "Service": i.source,
-                "Combined": f"{i.combined_score:.3f}",
-                "GMM": f"{i.gmm_score:.3f}",
-                "OOV": f"{i.oov_score:.3f}",
-                "Disagree": f"{i.disagreement_score:.3f}",
+                "Combined": f"{i.combined_score:.4f}",
+                "GMM": f"{i.gmm_score:.4f}",
+                "OOV": f"{i.oov_score:.4f}",
+                "Disagree": f"{i.disagreement_score:.4f}",
                 "Drift Win": str(i.drift_window) if i.drift_window is not None else "-",
             }
             for i in preview_slice
@@ -894,16 +894,33 @@ def _render_uploaded_audit_view(pipeline_obj) -> None:
     with col_inv:
         st.markdown(f"#### 📋 Incident Investigation: `{active_inc.log_id}`")
         m1, m2, m3, m4 = st.columns(4)
-        m1.metric("GMM Score", f"{active_inc.gmm_score:.3f}")
-        m2.metric("OOV Score", f"{active_inc.oov_score:.3f}")
-        m3.metric("Hybrid Score", f"{active_inc.combined_score:.3f}", delta=f"thr {active_inc.threshold:.3f}", delta_color="off")
-        m4.metric("Disagreement |G - O|", f"{active_inc.disagreement_score:.3f}", delta=f"Severity: {active_inc.severity.upper()}", delta_color="off")
+        m1.metric("GMM Score", f"{active_inc.gmm_score:.4f}")
+        m2.metric("OOV Score", f"{active_inc.oov_score:.4f}")
+        m3.metric("Hybrid Score", f"{active_inc.combined_score:.4f}", delta=f"thr {active_inc.threshold:.4f}", delta_color="off")
+        m4.metric("Disagreement |G - O|", f"{active_inc.disagreement_score:.4f}", delta=f"Severity: {active_inc.severity.upper()}", delta_color="off")
+
+        _cfg_fw = (pipeline_obj.cfg.get("fusion_weights") if pipeline_obj is not None else None) or {"gmm": 0.5, "oov": 0.5}
+        _wg = active_inc.gmm_weight if active_inc.gmm_weight is not None else float(_cfg_fw.get("gmm", 0.5))
+        _wo = active_inc.oov_weight if active_inc.oov_weight is not None else float(_cfg_fw.get("oov", 0.5))
+        _raw_gmm_str = f"{active_inc.gmm_raw_score:.4f}" if active_inc.gmm_raw_score is not None else "N/A (legacy record)"
+        _raw_oov_val = (
+            active_inc.oov_raw_score
+            if active_inc.oov_raw_score is not None
+            else 0.5 * (active_inc.unseen_token_ratio + float(active_inc.unseen_template))
+        )
+        with st.expander("🔬 Scoring & Decision Diagnostics (Raw vs Calibrated)", expanded=True):
+            st.markdown(
+                f"- **Raw GMM NLL:** `{_raw_gmm_str}` | **Calibrated GMM:** `{active_inc.gmm_score:.4f}`\n"
+                f"- **Raw OOV Score:** `{_raw_oov_val:.4f}` | **Calibrated OOV:** `{active_inc.oov_score:.4f}`\n"
+                f"- **Hybrid Formula:** `{_wg:.2f} * GMM_cal + {_wo:.2f} * OOV_cal` = `{active_inc.combined_score:.4f}`\n"
+                f"- **Detection Threshold:** `{active_inc.threshold:.4f}` | **Final Decision:** `{'ANOMALY' if active_inc.is_anomaly else 'NORMAL'}`"
+            )
 
         st.markdown("**Original Raw Log Entry:**")
         st.code(active_inc.raw_text, language="text")
         st.caption(
             f"Timestamp: `{active_inc.timestamp}` | Service: `{active_inc.source}` | "
-            f"Unseen Template: `{active_inc.unseen_template}` | Unseen Token Ratio: `{active_inc.unseen_token_ratio:.2f}`"
+            f"Unseen Template: `{active_inc.unseen_template}` | Unseen Token Ratio: `{active_inc.unseen_token_ratio:.4f}`"
         )
         st.markdown("**Chronological Context:**")
         for ctx_ln in active_inc.context_window:

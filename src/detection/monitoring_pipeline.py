@@ -88,6 +88,10 @@ class PersistedIncident:
     run_id: Optional[str] = None
     drift_window: Optional[int] = None
     drift_status: Optional[str] = None
+    gmm_raw_score: Optional[float] = None
+    oov_raw_score: Optional[float] = None
+    gmm_weight: Optional[float] = None
+    oov_weight: Optional[float] = None
 
 
 class IncrementalLogTailer:
@@ -502,6 +506,12 @@ class EndToEndMonitoringPipeline:
                 }
 
             dr_now = self.last_drift_report
+            _fw = active_cfg.get("fusion_weights") or {"gmm": 0.5, "oov": 0.5}
+            _wg = float(_fw.get("gmm", 0.5))
+            _wo = float(_fw.get("oov", 0.5))
+            _tw = _wg + _wo
+            _wg_norm = (_wg / _tw) if _tw > 0 else 0.5
+            _wo_norm = (_wo / _tw) if _tw > 0 else 0.5
             rec = PersistedIncident(
                 log_id=detail.result.log_id,
                 timestamp=parsed["timestamp"],
@@ -527,6 +537,10 @@ class EndToEndMonitoringPipeline:
                 run_id=self.run_id,
                 drift_window=dr_now.window_index if dr_now else None,
                 drift_status=("SUSTAINED_DRIFT" if dr_now.sustained_drift else ("WINDOW_SHIFT" if dr_now.window_drifted else "STABLE")) if dr_now else "INITIAL",
+                gmm_raw_score=float(detail.gmm_raw_score),
+                oov_raw_score=float(detail.oov_raw_score),
+                gmm_weight=round(_wg_norm, 4),
+                oov_weight=round(_wo_norm, 4),
             )
             processed_records.append(rec)
 
