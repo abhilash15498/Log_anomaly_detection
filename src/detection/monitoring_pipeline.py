@@ -11,7 +11,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from src.dashboard.feedback import FeedbackRecord, save_feedback
+from src.dashboard.feedback import FeedbackRecord, load_feedback, save_feedback
 from src.detection.adaptation import AdaptationBudget, AdaptationOutcome, SafeAdaptationController
 from src.detection.alert_budget import DEFAULT_BUDGETS, select_under_budget
 from src.detection.data_loader import load_preprocessed
@@ -28,6 +28,7 @@ logger = logging.getLogger(__name__)
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 INCIDENTS_FILE = PROJECT_ROOT / "data" / "processed" / "incidents.jsonl"
 ADAPTATION_LOG_FILE = PROJECT_ROOT / "data" / "processed" / "adaptation_history.jsonl"
+BATCH_SUMMARY_FILE = PROJECT_ROOT / "data" / "processed" / "batch_summaries.jsonl"
 UPLOAD_DIR = PROJECT_ROOT / "data" / "raw" / "uploads"
 ALLOWED_UPLOAD_EXTENSIONS = {".log", ".txt"}
 
@@ -712,6 +713,24 @@ def process_log_file_in_batches(
         pipeline.run_id = prev_run_id
 
     elapsed = _time.perf_counter() - t0
+    unseen_templates_count = len({r.get("template") for r in unseen_patterns if r.get("unseen_template")})
+    if not already_persisted:
+        save_batch_summary(
+            {
+                "batch_id": batch_id,
+                "run_id": run_id,
+                "source_file": source_file,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "total_lines": int(total_lines),
+                "processed_lines": int(processed_lines),
+                "normal_events": int(normal_events),
+                "anomalies_detected": int(anomalies_detected),
+                "first_drift_window": first_drift_window,
+                "first_drift_timestamp": first_drift_timestamp,
+                "unseen_templates_count": unseen_templates_count,
+            },
+            path=pipeline.incidents_path.parent / BATCH_SUMMARY_FILE.name,
+        )
     return {
         "file_path": str(path),
         "source_file": source_file,
@@ -797,4 +816,83 @@ def evaluate_predictions_against_labels_csv(
         "fault_tp": fault_tp,
         "fault_detection_rate": round(fault_detection_rate, 4),
         "phase_breakdown": phase_rows,
+    }
+
+
+def save_batch_summary(summary: Dict[str, object], path: Path = BATCH_SUMMARY_FILE) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(summary) + "\n")
+
+
+def load_batch_summaries(path: Path = BATCH_SUMMARY_FILE) -> Dict[str, Dict[str, object]]:
+    """Return latest saved summary keyed by batch_id."""
+    if not path.is_file():
+        return {}
+    out: Dict[str, Dict[str, object]] = {}
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+                bid = rec.get("batch_id")
+                if bid:
+                    out[str(bid)] = rec
+            except Exception:
+                continue
+    return out
+
+
+def get_uploaded_batch_audit_data(
+    batch_id: str,
+    *,
+    incidents_path: Path = INCIDENTS_FILE,
+    summaries_path: Optional[Path] = None,
+    feedback_path: Optional[Path] = None,
+) -> Dict[str, object]:
+    """Return strictly batch-scoped incidents, metrics, unseen templates, and admin feedback."""
+    all_persisted = load_persisted_incidents(incidents_path)
+    seen_ids = set()
+    batch_incidents: List[PersistedIncident] = []
+    for inc in all_persisted:
+        if inc.batch_id == batch_id and inc.log_id not in seen_ids:
+            seen_ids.add(inc.log_id)
+            batch_incidents.append(inc)
+
+    batch_incidents.sort(key=lambda i: i.combined_score, reverse=True)
+    sum_path = summaries_path or (incidents_path.parent / BATCH_SUMMARY_FILE.name)
+    summaries = load_batch_summaries(sum_path)
+    meta = summaries.get(batch_id, {})
+
+    anomalies_cnt = len(batch_incidents)
+    processed_lines = int(meta.get("processed_lines", anomalies_cnt))
+    normal_events = int(meta.get("normal_events", max(0, processed_lines - anomalies_cnt)))
+    anomaly_pct = (anomalies_cnt / processed_lines * 100.0) if processed_lines > 0 else 0.0
+    source_file = str(
+        meta.get("source_file")
+        or (batch_incidents[0].source_file if batch_incidents and batch_incidents[0].source_file else batch_id.split(":")[0])
+    )
+    unseen_templates = sorted({i.template for i in batch_incidents if i.unseen_template})
+
+    fb_records = load_feedback(feedback_path) if feedback_path is not None else load_feedback()
+    batch_fb = [r for r in fb_records if r.log_id in seen_ids]
+    confirmed_cnt = sum(1 for r in batch_fb if r.administrator_verdict == "confirmed")
+    dismissed_cnt = sum(1 for r in batch_fb if r.administrator_verdict == "dismissed")
+
+    return {
+        "batch_id": batch_id,
+        "source_file": source_file,
+        "processed_lines": processed_lines,
+        "normal_events": normal_events,
+        "detected_anomalies": anomalies_cnt,
+        "anomaly_pct": round(anomaly_pct, 2),
+        "first_drift_window": meta.get("first_drift_window"),
+        "first_drift_timestamp": meta.get("first_drift_timestamp"),
+        "unseen_templates": unseen_templates,
+        "incidents": batch_incidents,
+        "admin_confirmed": confirmed_cnt,
+        "admin_dismissed": dismissed_cnt,
+        "admin_total": len(batch_fb),
     }

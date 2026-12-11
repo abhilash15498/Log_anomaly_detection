@@ -19,6 +19,7 @@ import streamlit as st
 
 from src.dashboard.feedback import (
     get_feedback_summary,
+    load_feedback,
     persist_adapted_thresholds,
     save_feedback,
 )
@@ -38,6 +39,7 @@ if (
     not hasattr(_mp_mod, "process_log_file_in_batches")
     or not hasattr(_mp_mod, "save_uploaded_log_file")
     or not hasattr(_mp_mod, "evaluate_predictions_against_labels_csv")
+    or not hasattr(_mp_mod, "get_uploaded_batch_audit_data")
     or "run_id" not in getattr(_mp_mod.PersistedIncident, "__dataclass_fields__", {})
     or "max_llm_calls" not in inspect.signature(_mp_mod.process_log_file_in_batches).parameters
 ):
@@ -47,6 +49,7 @@ from src.detection.monitoring_pipeline import (
     EndToEndMonitoringPipeline,
     IncrementalLogTailer,
     evaluate_predictions_against_labels_csv,
+    get_uploaded_batch_audit_data,
     load_adaptation_history,
     load_persisted_incidents,
     process_log_file_in_batches,
@@ -229,7 +232,7 @@ if st.session_state.get("pipeline_init_error"):
 tab_observer, tab_ops, tab_audit, tab_multi = st.tabs([
     "⚡ Live Log Monitor & Anomaly Detection",
     "🛡️ Drift, Adaptation & Incident Queue",
-    "📋 Benchmark Incident Audit",
+    "📋 Benchmark & Dataset Evaluation",
     "📊 Model Performance & Benchmark",
 ])
 
@@ -792,39 +795,66 @@ with tab_ops:
                 st.rerun()
 
 def _render_uploaded_audit_view(pipeline_obj) -> None:
-    """Render Tab 3 Incident Audit exclusively from persisted uploaded-file incidents (never HDFS)."""
+    """Render Tab 3 Evaluation exclusively from persisted uploaded-file batches (never HDFS)."""
+    st.markdown("### 📁 Uploaded Microservice Log Evaluation")
     all_persisted = load_persisted_incidents()
     file_eval = st.session_state.get("last_file_eval")
     file_incidents = [i for i in all_persisted if i.batch_id]
     if not file_incidents:
-        st.info("No uploaded microservice log incidents persisted yet. Process a file in Tab 1 first.")
+        st.info(
+            "No uploaded microservice log batch processed yet. "
+            "Go to **Tab 1 → Upload / Monitor Log File**, upload a `.log` or `.txt` file, and click **Start Real-Time Infrastructure Stream & Observer**."
+        )
         return
 
     batches = list(dict.fromkeys(i.batch_id for i in reversed(file_incidents) if i.batch_id))
     default_batch = file_eval["batch_id"] if (file_eval and file_eval.get("batch_id") in batches) else batches[0]
     sel_batch = st.selectbox("Select Uploaded File Batch:", batches, index=batches.index(default_batch), key="tab3_batch_sel")
-    batch_incidents = [i for i in file_incidents if i.batch_id == sel_batch]
-    batch_incidents.sort(key=lambda i: i.combined_score, reverse=True)
 
-    total_ingested = (
-        file_eval["processed_lines"]
-        if (file_eval and file_eval.get("batch_id") == sel_batch)
-        else len(batch_incidents)
-    )
-    source_name = batch_incidents[0].source_file or sel_batch.split(":")[0]
-    unseen_cnt = sum(1 for i in batch_incidents if i.unseen_template or i.unseen_token_ratio > 0.0)
-    fb_summary = get_feedback_summary()
-
-    k1, k2, k3, k4 = st.columns(4)
-    k1.markdown(f"<div class='kpi-card'><div class='kpi-label'>Ingested Logs</div><div class='kpi-value'>{total_ingested:,}</div><div class='kpi-sub'>{source_name}</div></div>", unsafe_allow_html=True)
-    k2.markdown(f"<div class='kpi-card'><div class='kpi-label'>Flagged Incidents</div><div class='kpi-value'>{len(batch_incidents):,}</div><div class='kpi-sub'>{len(batch_incidents)/max(1, total_ingested)*100:.2f}% anomaly rate</div></div>", unsafe_allow_html=True)
-    k3.markdown(f"<div class='kpi-card'><div class='kpi-label'>Active Architecture</div><div class='kpi-value'>GMM + OOV</div><div class='kpi-sub'>{unseen_cnt:,} unseen OOV event(s)</div></div>", unsafe_allow_html=True)
-    k4.markdown(f"<div class='kpi-card'><div class='kpi-label'>Admin Triage Actions</div><div class='kpi-value'>{fb_summary['total']}</div><div class='kpi-sub'>{fb_summary['confirmed']} Confirmed | {fb_summary['dismissed']} Suppressed</div></div>", unsafe_allow_html=True)
-
-    if file_eval and file_eval.get("batch_id") == sel_batch:
+    audit = get_uploaded_batch_audit_data(sel_batch)
+    batch_incidents = audit["incidents"]
+    source_name = audit["source_file"]
+    total_ingested = audit["processed_lines"]
+    normal_cnt = audit["normal_events"]
+    anomalies_cnt = audit["detected_anomalies"]
+    anomaly_pct = audit["anomaly_pct"]
+    unseen_templates = audit["unseen_templates"]
+    dw = audit["first_drift_window"]
+    dt = audit["first_drift_timestamp"]
+    if file_eval and file_eval.get("batch_id") == sel_batch and dw is None:
         dw = file_eval.get("first_drift_window")
         dt = file_eval.get("first_drift_timestamp")
-        st.info(f"**Batch ID:** `{sel_batch}` | **First Sustained Drift Window:** `{dw if dw is not None else 'None'}` (`{dt or 'N/A'}`)")
+
+    st.info(
+        f"**Selected Filename:** `{source_name}`  |  **Batch ID:** `{sel_batch}`  |  "
+        f"**First Sustained Drift Window:** `{dw if dw is not None else 'None'}` (`{dt or 'N/A'}`)"
+    )
+
+    k1, k2, k3, k4 = st.columns(4)
+    k1.markdown(
+        f"<div class='kpi-card'><div class='kpi-label'>Processed Lines</div>"
+        f"<div class='kpi-value'>{total_ingested:,}</div>"
+        f"<div class='kpi-sub'>Normal: {normal_cnt:,}</div></div>",
+        unsafe_allow_html=True,
+    )
+    k2.markdown(
+        f"<div class='kpi-card'><div class='kpi-label'>Detected Anomalies</div>"
+        f"<div class='kpi-value'>{anomalies_cnt:,}</div>"
+        f"<div class='kpi-sub'>{anomaly_pct:.2f}% anomaly rate</div></div>",
+        unsafe_allow_html=True,
+    )
+    k3.markdown(
+        f"<div class='kpi-card'><div class='kpi-label'>Unseen Log Templates</div>"
+        f"<div class='kpi-value'>{len(unseen_templates):,}</div>"
+        f"<div class='kpi-sub'>GMM + OOV (Microservice)</div></div>",
+        unsafe_allow_html=True,
+    )
+    k4.markdown(
+        f"<div class='kpi-card'><div class='kpi-label'>Admin Triage (This Batch)</div>"
+        f"<div class='kpi-value'>{audit['admin_total']}</div>"
+        f"<div class='kpi-sub'>{audit['admin_confirmed']} Confirmed | {audit['admin_dismissed']} Suppressed</div></div>",
+        unsafe_allow_html=True,
+    )
 
     st.markdown("<br>", unsafe_allow_html=True)
     col_q, col_inv = st.columns([1, 2])
@@ -836,6 +866,9 @@ def _render_uploaded_audit_view(pipeline_obj) -> None:
             if q_filter
             else batch_incidents
         )
+        if not filtered:
+            st.warning("No incidents match the filter.")
+            return
         preview_slice = filtered[:500]
         df_up = pd.DataFrame([
             {
@@ -845,14 +878,18 @@ def _render_uploaded_audit_view(pipeline_obj) -> None:
                 "GMM": f"{i.gmm_score:.3f}",
                 "OOV": f"{i.oov_score:.3f}",
                 "Disagree": f"{i.disagreement_score:.3f}",
-                "Drift Win": i.drift_window if i.drift_window is not None else "-",
+                "Drift Win": str(i.drift_window) if i.drift_window is not None else "-",
             }
             for i in preview_slice
         ])
-        st.caption(f"Showing top {len(preview_slice):,} of {len(filtered):,} persisted incidents. **Click a row to inspect:**")
-        sel_ev = st.dataframe(df_up, use_container_width=True, height=460, selection_mode="single-row", on_select="rerun", key="tab3_file_df")
+        st.caption(f"Showing top {len(preview_slice):,} of {len(filtered):,} unique batch incidents. **Click a row to inspect:**")
+        sel_ev = st.dataframe(df_up, use_container_width=True, height=460, selection_mode="single-row", on_select="rerun", key=f"tab3_file_df_{sel_batch}")
         sel_rows = sel_ev.selection.rows if sel_ev else []
         active_inc = preview_slice[sel_rows[0]] if (sel_rows and sel_rows[0] < len(preview_slice)) else preview_slice[0]
+
+        if unseen_templates:
+            with st.expander(f"🔎 Unseen Log Templates in Batch ({len(unseen_templates)})"):
+                st.dataframe(pd.DataFrame([{"Unseen Template": t} for t in unseen_templates[:100]]), use_container_width=True, hide_index=True)
 
     with col_inv:
         st.markdown(f"#### 📋 Incident Investigation: `{active_inc.log_id}`")
@@ -860,17 +897,21 @@ def _render_uploaded_audit_view(pipeline_obj) -> None:
         m1.metric("GMM Score", f"{active_inc.gmm_score:.3f}")
         m2.metric("OOV Score", f"{active_inc.oov_score:.3f}")
         m3.metric("Hybrid Score", f"{active_inc.combined_score:.3f}", delta=f"thr {active_inc.threshold:.3f}", delta_color="off")
-        m4.metric("Disagreement |G - O|", f"{active_inc.disagreement_score:.3f}", delta=f"Drift: {active_inc.drift_status or 'N/A'}", delta_color="off")
+        m4.metric("Disagreement |G - O|", f"{active_inc.disagreement_score:.3f}", delta=f"Severity: {active_inc.severity.upper()}", delta_color="off")
 
+        st.markdown("**Original Raw Log Entry:**")
         st.code(active_inc.raw_text, language="text")
-        st.caption(f"Timestamp: `{active_inc.timestamp}` | Service: `{active_inc.source}` | Template: `{active_inc.template}`")
-        st.markdown("**Chronological Log Context:**")
+        st.caption(
+            f"Timestamp: `{active_inc.timestamp}` | Service: `{active_inc.source}` | "
+            f"Unseen Template: `{active_inc.unseen_template}` | Unseen Token Ratio: `{active_inc.unseen_token_ratio:.2f}`"
+        )
+        st.markdown("**Chronological Context:**")
         for ctx_ln in active_inc.context_window:
             cls = "log-anomaly" if ctx_ln == active_inc.raw_text else "log-normal"
             tag = "🔴 [ROOT EVENT]" if ctx_ln == active_inc.raw_text else "⚪ [CONTEXT]"
             st.markdown(f"<div class='log-row {cls}'>{tag} {ctx_ln}</div>", unsafe_allow_html=True)
 
-        st.markdown(f"**Diagnosis (`{active_inc.diagnosis_status}`):** {active_inc.explanation}")
+        st.markdown(f"**Root-Cause Diagnosis (`{active_inc.diagnosis_status}`):** {active_inc.explanation}")
         for act in active_inc.recommended_actions:
             st.code(act, language="bash")
 
@@ -878,28 +919,32 @@ def _render_uploaded_audit_view(pipeline_obj) -> None:
         with fb1:
             if st.button("✅ Confirm Incident", key=f"t3_conf_{active_inc.log_id}", use_container_width=True) and pipeline_obj is not None:
                 pipeline_obj.submit_admin_feedback(active_inc, "confirmed")
-                st.success("Confirmed anomaly recorded.")
+                st.success("Confirmed anomaly recorded for this batch.")
                 st.rerun()
         with fb2:
             if st.button("❌ Suppress Alert (Verified Normal)", key=f"t3_dism_{active_inc.log_id}", use_container_width=True) and pipeline_obj is not None:
                 pipeline_obj.submit_admin_feedback(active_inc, "dismissed")
-                st.warning("Dismissed and added to verified-normal adaptation buffer.")
+                st.warning("Suppressed and added to verified-normal adaptation buffer.")
                 st.rerun()
 
 
 # -------------------------------------------------------------------
-# TAB 3: ACTIVE INCIDENT QUEUE & AUDIT (BENCHMARK OR UPLOADED LOG)
+# TAB 3: BENCHMARK & DATASET EVALUATION
 # -------------------------------------------------------------------
 with tab_audit:
+    _has_uploaded_batches = any(i.batch_id for i in persisted_incidents) or bool(st.session_state.get("last_file_eval"))
+    _audit_options = ["Uploaded Microservice Log", "HDFS Benchmark"]
     audit_source = st.radio(
-        "Audit Data Source:",
-        ["HDFS Benchmark", "Uploaded Microservice Log"],
+        "Dataset / Evaluation Workflow:",
+        _audit_options,
+        index=0 if _has_uploaded_batches else 1,
         horizontal=True,
         key="tab3_audit_source",
     )
     if audit_source == "Uploaded Microservice Log":
         _render_uploaded_audit_view(pipeline)
     else:
+        st.markdown("### 📋 Offline HDFS Benchmark Evaluation")
         col_kpi1, col_kpi2, col_kpi3, col_kpi4 = st.columns(4)
 
         all_details = detect_detailed(limit=1000)
@@ -948,7 +993,12 @@ with tab_audit:
 
         anomalies_list = [d for d in all_details if d.result.is_anomaly]
         unseen_in_batch = [d for d in all_details if d.unseen_template or d.unseen_token_ratio > 0.0]
-        fb_summary = get_feedback_summary()
+        _all_fb = [r for r in load_feedback() if not r.log_id.startswith("file_") and not r.log_id.startswith("live_")]
+        fb_summary = {
+            "total": len(_all_fb),
+            "confirmed": sum(1 for r in _all_fb if r.administrator_verdict == "confirmed"),
+            "dismissed": sum(1 for r in _all_fb if r.administrator_verdict == "dismissed"),
+        }
         adapt_history = st.session_state.get("adaptation_history", {"accepted": 0, "rejected": 0, "state": "Idle (Awaiting Verified Feedback)"})
 
         with budget_col2:
