@@ -590,10 +590,11 @@ with tab_observer:
                         st.warning("Cancellation requested...")
                 if _snap.get("last_record") is not None:
                     _lr = _snap["last_record"]
-                    live_gmm_ph.metric("GMM Score", f"{_lr.gmm_score:.4f}", delta=f"disagree {_lr.disagreement_score:.4f}", delta_color="off")
-                    live_oov_ph.metric("OOV Score", f"{_lr.oov_score:.4f}", delta=f"unseen_tok {_lr.unseen_token_ratio:.4f}", delta_color="off")
-                    live_hybrid_ph.metric(
-                        "GMM + OOV",
+                    _fg1, _fg2, _fg3 = st.columns(3)
+                    _fg1.metric("Last GMM Score", f"{_lr.gmm_score:.4f}", delta=f"disagree {_lr.disagreement_score:.4f}", delta_color="off")
+                    _fg2.metric("Last OOV Score", f"{_lr.oov_score:.4f}", delta=f"unseen_tok {_lr.unseen_token_ratio:.4f}", delta_color="off")
+                    _fg3.metric(
+                        "Last GMM + OOV",
                         f"{_lr.combined_score:.4f}",
                         delta=f"thr {_lr.threshold:.4f} | {'ANOMALY' if _lr.is_anomaly else 'NORMAL'}",
                         delta_color="off",
@@ -632,6 +633,16 @@ with tab_observer:
 
             _render_file_job_progress()
             _snap_done = _job_mgr.snapshot()
+            if _snap_done.get("last_record") is not None:
+                _lr_done = _snap_done["last_record"]
+                live_gmm_ph.metric("GMM Score", f"{_lr_done.gmm_score:.4f}", delta=f"disagree {_lr_done.disagreement_score:.4f}", delta_color="off")
+                live_oov_ph.metric("OOV Score", f"{_lr_done.oov_score:.4f}", delta=f"unseen_tok {_lr_done.unseen_token_ratio:.4f}", delta_color="off")
+                live_hybrid_ph.metric(
+                    "GMM + OOV",
+                    f"{_lr_done.combined_score:.4f}",
+                    delta=f"thr {_lr_done.threshold:.4f} | {'ANOMALY' if _lr_done.is_anomaly else 'NORMAL'}",
+                    delta_color="off",
+                )
             if _snap_done.get("summary") is not None:
                 summary = _snap_done["summary"]
                 rate_pct = (summary["anomalies_detected"] / max(1, summary["processed_lines"])) * 100.0
